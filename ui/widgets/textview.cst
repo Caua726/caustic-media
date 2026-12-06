@@ -80,6 +80,9 @@ let is i32 as ROLE_ERROR   with imut = 5;
 let is i32 as ROLE_WARNING with imut = 6;
 let is i32 as ROLE_SUCCESS with imut = 7;
 let is i32 as ROLE_SELECTION with imut = 8;
+// ROLE_SYNTAX + a class of source text (style.SYN_*): the theme's colour for
+// it, as ui/syntax.cst's styles ask.
+let is i32 as ROLE_SYNTAX  with imut = 16;
 
 // What a style changes of the text: anything left as text_style makes it is
 // as it would be. Over another, what it says wins and the rest stays.
@@ -219,6 +222,9 @@ struct Doc {
     key_fg      as math.color.Color;   // the theme's colours they were laid out in
     key_bg      as math.color.Color;
     nlooks      as i64;
+    key_syn     as f64;     // and its source text's, summed
+    told_a      as i64;     // the selection SELECTION_CHANGED last said
+    told_c      as i64;
 }
 
 struct Data {
@@ -563,7 +569,20 @@ fn _role(th as *style.Theme, role as i32, given as math.color.Color) as math.col
     if (role == ROLE_WARNING) { return th.palette.warning; }
     if (role == ROLE_SUCCESS) { return th.palette.success; }
     if (role == ROLE_SELECTION) { return th.palette.selection_bg; }
+    if (role >= ROLE_SYNTAX && role < ROLE_SYNTAX + cast(i32, style.SYN_COUNT)) { return th.syntax[role - ROLE_SYNTAX]; }
     return given;
+}
+
+// The theme's source text colours as one number, to know they changed.
+fn _syn_key(th as *style.Theme) as f64 {
+    let is f64 as k with mut = 0.0;
+    let is i64 as i with mut = 0;
+    while (i < style.SYN_COUNT) {
+        let is f64 as w = cast(f64, i + 1);
+        k = k + th.syntax[i].r * w + th.syntax[i].g * w * 31.0 + th.syntax[i].b * w * 977.0;
+        i = i + 1;
+    }
+    return k;
 }
 
 // Whether anything colours the text at all.
@@ -899,16 +918,20 @@ fn _fresh(t as *tree.Tree, w as i64, d as *Doc) as void {
         cast(i64, st.family) == cast(i64, d.key_family)) {
         // Only its colours: what is styled by them laid out again, and asked
         // of the highlighter again, which may choose by the theme.
+        let is f64 as syn = _syn_key(th);
         if (_styled_at_all(d) == 1 && (th.palette.fg.r != d.key_fg.r || th.palette.fg.g != d.key_fg.g || th.palette.fg.b != d.key_fg.b ||
-                                       th.palette.view_bg.r != d.key_bg.r || th.palette.view_bg.g != d.key_bg.g || th.palette.view_bg.b != d.key_bg.b)) {
+                                       th.palette.view_bg.r != d.key_bg.r || th.palette.view_bg.g != d.key_bg.g || th.palette.view_bg.b != d.key_bg.b ||
+                                       syn != d.key_syn)) {
             d.key_fg = th.palette.fg;
             d.key_bg = th.palette.view_bg;
+            d.key_syn = syn;
             _relaid(d, 1);
         }
         return;
     }
     d.key_fg = th.palette.fg;
     d.key_bg = th.palette.view_bg;
+    d.key_syn = _syn_key(th);
     let is *txt.Service as svc = _service(t);
     if (cast(i64, svc) == 0) { return; }
     let is model.Params as pp = model.params();
@@ -1220,12 +1243,18 @@ fn _area(t as *tree.Tree, w as i64, d as *Doc) as void {
     tree.set_text_area(t, w, _rect_at(t, w, d, d.caret, d.upstream, _caret_into(d)));
 }
 
-// The caret kept in view by what holds it, the input method told.
+// The caret kept in view by what holds it, the input method told, and its
+// watchers, when the caret or the selection is not where it was.
 fn _moved(t as *tree.Tree, w as i64, d as *Doc) as void {
     let is math.rect.Rect as cr = _rect_at(t, w, d, d.caret, d.upstream, _caret_into(d));
     router.reveal_rect(t, w, &cr);
     _area(t, w, d);
     widget.changed(t, w, widget.CHANGED_PAINT);
+    if (d.anchor != d.told_a || d.caret != d.told_c) {
+        d.told_a = d.anchor;
+        d.told_c = d.caret;
+        signal.emit(t, w, signal.SELECTION_CHANGED, cast(*u8, 0));
+    }
 }
 
 // The text changed: its paragraphs told, laid out again, CHANGED. The
@@ -1280,6 +1309,67 @@ fn paragraph_of(t as *tree.Tree, w as i64, at as i64) as i64 {
     let is *Doc as d = _doc(t, w);
     if (cast(i64, d) == 0) { return 0; }
     return textbuf.para_of(&d.buf, at);
+}
+
+// Where paragraph i starts, and where it ends — its line feed left out; the
+// text's end for one past the last.
+fn paragraph_start(t as *tree.Tree, w as i64, i as i64) as i64 {
+    let is *Doc as d = _doc(t, w);
+    if (cast(i64, d) == 0) { return 0; }
+    if (i <= 0) { return 0; }
+    if (i >= textbuf.paragraphs(&d.buf)) { return textbuf.length(&d.buf); }
+    return textbuf.para_start(&d.buf, i);
+}
+
+fn paragraph_end(t as *tree.Tree, w as i64, i as i64) as i64 {
+    let is *Doc as d = _doc(t, w);
+    if (cast(i64, d) == 0) { return 0; }
+    if (i < 0) { return 0; }
+    if (i >= textbuf.paragraphs(&d.buf)) { return textbuf.length(&d.buf); }
+    return textbuf.para_end(&d.buf, i);
+}
+
+// The characters between offset at and the start of its paragraph: its
+// column, counted from 0 — found within the paragraph, not from the text's
+// start.
+fn column(t as *tree.Tree, w as i64, at as i64) as i64 {
+    let is *Doc as d = _doc(t, w);
+    if (cast(i64, d) == 0) { return 0; }
+    let is i64 as a = _clamp(d, at);
+    let is i64 as ps = textbuf.para_start(&d.buf, textbuf.para_of(&d.buf, a));
+    return textbuf.char_of(&d.buf, a) - textbuf.char_of(&d.buf, ps);
+}
+
+// Where undoing has its text (textbuf.state): the same number whenever the
+// text is as it was then — an editor's saved text, undone back to — and a new
+// one after any edit. 0 for text the program set.
+fn edit_state(t as *tree.Tree, w as i64) as i64 {
+    let is *Doc as d = _doc(t, w);
+    if (cast(i64, d) == 0) { return 0; }
+    return textbuf.state(&d.buf);
+}
+
+// n bytes at at made s, m bytes, as a person's change — a step to undo, as a
+// paste is — line ends made line feeds, nothing that is not UTF-8 let in; the
+// caret after what went in, nothing selected. A find and replace's: all its
+// replacements as one change are one step. 1, or 0 for a place outside the
+// text, a read-only view, or memory refused.
+fn replace(t as *tree.Tree, w as i64, at as i64, n as i64, s as *u8, m as i64) as i32 {
+    let is *Doc as d = _doc(t, w);
+    if (cast(i64, d) == 0 || d.editable == 0) { return 0; }
+    if (at < 0 || n < 0 || at + n > textbuf.length(&d.buf) || m < 0) { return 0; }
+    _end_composition(t, w, d);
+    if (_tmp_room(d, m + 1) == 0) { return 0; }
+    let is i64 as k with mut = 0;
+    if (m > 0) { k = textedit.accept(s, m, 0 - 1, cast(textedit.FilterFn, 0), cast(*u8, 0), 1, d.tmp); }
+    if (k == 0 && n == 0) { return 1; }
+    if (textbuf.change(&d.buf, at, n, d.tmp, k) == 0) { return 0; }
+    d.anchor = at + k;
+    d.caret = at + k;
+    d.upstream = 0;
+    d.want_x = 0.0 - 1.0;
+    _edited(t, w, d);
+    return 1;
 }
 
 fn caret(t as *tree.Tree, w as i64) as i64 {
