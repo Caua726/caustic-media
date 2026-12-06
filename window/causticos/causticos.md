@@ -8,7 +8,7 @@ it; `backend.cst` is the window.
 ```
 causticos/
   proto.cst     the messages, packing, a reader that assembles them
-  backend.cst   the window: surface, frames, input, popups, the selections, drag and drop
+  backend.cst   the window: surface, frames, alpha and scale, input, popups, the selections, drag and drop
   look.cst      the system's colours as the desktop's settings
 ```
 
@@ -22,6 +22,26 @@ buffers: one shown, one written. A frame goes up with `PRESENT`, and the next
 is written once `FRAME` says the other buffer is free; a submit that comes
 sooner waits for it and is the one shown. What is copied is this frame's
 damage and the last one's, which the buffer written now has not seen.
+
+## Alpha and the scale
+
+The `HELLO` asks for the window manager's scale always, and for alpha when
+the window was opened to be seen through (`Config.transparent`: the
+toolkit's windows, for the shadow round their frame and their rounded
+corners, and its popups). `OUTPUT` answers it, before opening returns: the
+scale in 120ths, and whether the alpha is composed. With it granted a frame
+goes into the segment premultiplied (`gpu/bgra.cst`), as the compositor
+reads it, and `device.transparent` and `device.composited` say 1; without it
+— not asked, or a window manager that never answers — the window is opaque
+and one to one, as it always was.
+
+Every number on the channel stays a physical pixel — the window's size, the
+pointer, size hints, a popup's place — as the device's own numbers are: the
+scale is only how many of them the toolkit lays a logical one out over
+(`device.scale_120`, `display.scale`). The window manager's `scale` changed
+while the window is open comes as another `OUTPUT`, told as `SETTINGS`, the
+toolkit then laying out again at it, as it does on Wayland; the alpha coming
+or going would come as `COMPOSITOR`.
 
 ## Windows, dialogs, popups
 
@@ -117,8 +137,9 @@ family or an application by its own name. They are one size, 56 pixels.
 ## What it does not have
 
 No named formats other than `text/html`, and no DIB beside a PNG. No
-transparency: the window manager composes opaque content. No
-scale: one pixel is one pixel.
+window geometry inside the surface, as Wayland's: the shadow the toolkit
+draws round its frame is part of the window to the window manager — placed,
+tiled and snapped with it; a maximised window has none.
 
 ## Fonts
 
@@ -132,5 +153,5 @@ root lives in memory and is made again at every boot.
 
 `tools/causticos/run.sh` builds tests for `caustic-x86_64`, puts them on a
 root image beside the repository's `testdata/` and runs them in one headless
-boot of QEMU. `clip_test`, `drag_test`, `open_test` and `look_test` play the
-window manager on a channel of their own.
+boot of QEMU. `clip_test`, `drag_test`, `open_test`, `look_test` and
+`output_test` play the window manager on a channel of their own.

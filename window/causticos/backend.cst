@@ -8,7 +8,11 @@
 // submit copies the frame into it. The segment holds two buffers: one the
 // screen shows, one written; a frame is shown with PRESENT and the next is
 // written once FRAME says the other buffer is free again. A submit that
-// comes before then waits for it, and is the one shown.
+// comes before then waits for it, and is the one shown. A window opened to
+// be seen through asks for its alpha to be composed, and is copied in
+// premultiplied once the window manager grants it (OUTPUT, which also says
+// the scale the program lays out at; every number here stays a physical
+// pixel).
 //
 // Everything a window is told is read off its channel by pump: lifecycle
 // into the window's own queue (window/event.cst), what a person did into its
@@ -26,6 +30,7 @@ use "../../input/event.cst" as ie;
 use "../../input/keys.cst" as keys;
 use "../transfer.cst" as transfer;
 use "../damage.cst" as damage;
+use "../../gpu/bgra.cst" as bgra;
 use "proto.cst" as p;
 use "look.cst" as look;
 use "../settings.cst" as settings;
@@ -41,6 +46,9 @@ let is i64 as MAX_EVENTS with imut = 64;
 
 // How long opening a window waits for the window manager's answers.
 let is i64 as ANSWER_NS with imut = 3000000000;
+// And for OUTPUT, which a window manager that knows no alpha and no scale
+// never sends: the window is then opaque and one to one.
+let is i64 as OUTPUT_NS with imut = 500000000;
 
 struct Config {
     title     as *u8;
@@ -53,6 +61,7 @@ struct Config {
     anchor    as i32;    // a popup's placement: positioner.cst's numbers, the protocol's own
     gravity   as i32;
     adjust    as i32;
+    transparent as i32;  // its pixels' alpha shows what is behind it, if the window manager composes it
     owner     as *Native;
     ax        as i64;    // the anchor rectangle, in the owner's content
     ay        as i64;
@@ -163,6 +172,11 @@ struct Native {
     drag_offer   as transfer.Offer;
     icon         as transfer.Bytes;   // ARGB rows, icon_w * 4 each; empty for none
     icon_w as i64; icon_h as i64; icon_hx as i64; icon_hy as i64;
+    // What OUTPUT said: the scale it is drawn at, in 120ths, and whether its
+    // alpha — asked for with the HELLO — is composed.
+    scale120     as i64;
+    alpha_asked  as i32;
+    alpha        as i32;
 }
 
 // The program's windows: the first is the one the program was started with.
@@ -642,6 +656,7 @@ fn _handle(n as *Native, m as *i64) as void {
         }
         return;
     }
+    if (kind == p.OUTPUT) { _output(n, m, 1); return; }
     if (kind == p.POPUP_DONE) {
         n.dismissed = 1;
         _emit(n, event.POPUP_DONE, kind, 0, 0, 0, 0);
@@ -753,6 +768,26 @@ fn _handle(n as *Native, m as *i64) as void {
     }
 }
 
+// OUTPUT: the scale, and whether the alpha is composed. Once the window is
+// open (tell), a new scale is told as the desktop's settings changing — the
+// toolkit reads the scale again with them, as on Wayland — and the alpha
+// coming or going as the compositor changing. The buffer is then copied
+// whole: what it holds was turned for the other.
+fn _output(n as *Native, m as *i64, tell as i32) as void {
+    let is i64 as s with mut = m[1];
+    if (s <= 0) { s = 120; }
+    let is i32 as alpha = cast(i32, n.alpha_asked == 1 && (m[2] & p.OUTPUT_ALPHA) != 0);
+    if (s != n.scale120) {
+        n.scale120 = s;
+        if (tell == 1) { _emit(n, event.SETTINGS, p.OUTPUT, 0, 0, 0, 0); }
+    }
+    if (alpha != n.alpha) {
+        n.alpha = alpha;
+        n.presented = 0;
+        if (tell == 1) { _emit(n, event.COMPOSITOR, p.OUTPUT, 0, 0, 0, 0); }
+    }
+}
+
 // Everything on the channel now, read and told — and, in a window that is
 // not a popup, a change to the system's look since the last, as SETTINGS.
 fn pump(w as *Window) as void {
@@ -797,8 +832,11 @@ fn _segment(n as *Native, room_w as i64, room_h as i64, nbuf as i64) as i32 {
         return 0;
     }
     if (os.caustic.fd_send(n.chan, n.seg) != 0) { return 0; }
-    let is i64 as c with mut = p.VERSION;
+    // The scale is always asked for — what the program does with it is its
+    // own — and alpha when the window was opened to be seen through.
+    let is i64 as c with mut = p.VERSION | p.SCALE;
     if (nbuf == 2) { c = c | p.TWO_BUFFERS; }
+    if (n.alpha_asked == 1) { c = c | p.ALPHA; }
     return cast(i32, p.send(n.chan, p.HELLO, n.seg_pages, n.stride, c) == 0);
 }
 
@@ -876,7 +914,11 @@ fn _copy_rect(n as *Native, base as i64, x0 as i64, y0 as i64, x1 as i64, y1 as 
     if (cx1 <= cx0) { return; }
     let is i64 as y with mut = _clip(y0, n.h);
     while (y < cy1) {
-        _to_bgra(base + y * n.stride + cx0 * 4, cast(i64, n.pixels) + (y * n.w + cx0) * 4, cx1 - cx0);
+        let is i64 as dst = base + y * n.stride + cx0 * 4;
+        let is i64 as src = cast(i64, n.pixels) + (y * n.w + cx0) * 4;
+        // With its alpha composed, premultiplied as the compositor reads it.
+        if (n.alpha == 1) { bgra.convert(dst, src, cx1 - cx0, 1); }
+        else { _to_bgra(dst, src, cx1 - cx0); }
         y = y + 1;
     }
 }
@@ -988,6 +1030,7 @@ fn _native() as *Native {
     mem.memzero(cast(*u8, n), sizeof(Native));
     n.chan = 0 - 1;
     n.seg = 0 - 1;
+    n.scale120 = 120;
     p.reader_init(&n.rd);
     transfer.bytes_init(&n.clip);
     transfer.bytes_init(&n.drop);
@@ -1086,7 +1129,12 @@ fn open_config(c as *Config) as Window {
     }
     if (rw < n.w) { rw = n.w; }
     if (rh < n.h) { rh = n.h; }
+    n.alpha_asked = cast(i32, c.transparent != 0);
     if (_segment(n, rw, rh, nbuf) == 0 || _pixels(n) == 0) { _fail(&w, n, NO_SURFACE); return w; }
+    // The HELLO's answer, before anything is drawn: the scale the program
+    // lays out at, and whether what it leaves clear is seen through.
+    let is [4]i64 as om;
+    if (_await_for(n, p.OUTPUT, &om[0], OUTPUT_NS) == 1) { _output(n, &om[0], 0); }
     n.popup_w = n.w;
     n.popup_h = n.h;
     n.alive = 1;
@@ -1228,6 +1276,13 @@ fn poll_input(w as *Window, out as *ie.Event) as i32 {
 }
 
 fn width(w as *Window) as i64 { if (cast(i64, w.n) == 0) { return 0; } return w.n.w; }
+// Physical pixels to a logical one, in 120ths: what OUTPUT said, 120 before.
+fn scale_120(w as *Window) as i32 { if (cast(i64, w.n) == 0) { return 120; } return cast(i32, w.n.scale120); }
+// Whether its alpha shows what is behind it: asked for, and granted.
+fn transparent(w as *Window) as i32 { if (cast(i64, w.n) == 0) { return 0; } return w.n.alpha; }
+// The window manager composes alpha: only a window that asked learns it, so
+// it is said of that window.
+fn composited(w as *Window) as i32 { return transparent(w); }
 fn height(w as *Window) as i64 { if (cast(i64, w.n) == 0) { return 0; } return w.n.h; }
 fn resized(w as *Window) as i32 { if (cast(i64, w.n) == 0) { return 0; } return w.n.resized; }
 fn should_close(w as *Window) as i32 { if (cast(i64, w.n) == 0) { return 0; } return w.n.asked; }
