@@ -23,9 +23,10 @@ message number) and whose others are the rate and channels it mixes in. No
 gate, or something else at it, and `open` fails.
 
 **Each device is a client of its own**, with one stream on its channel. soundd
-reads a client's channel while any of that client's streams has room; two
-streams on one channel would let a message arrive for one that has none, and
-soundd would drop what did not fit (it counts those as `DROPPED` in its log).
+reads a write's header first, and when its stream has no room it holds it and
+reads nothing more of that channel until there is: streams sharing a channel
+would wait behind each other, so a device has one of its own and waits for
+nobody.
 
 ## The wire
 
