@@ -8,7 +8,7 @@ it; `backend.cst` is the window.
 ```
 causticos/
   proto.cst     the messages, packing, a reader that assembles them
-  backend.cst   the window: surface, frames, input, popups, clipboard, drag and drop
+  backend.cst   the window: surface, frames, input, popups, the selections, drag and drop
   look.cst      the system's colours as the desktop's settings
 ```
 
@@ -65,6 +65,23 @@ segment (`DRAG_DATA`) the window manager hands on as it is. `DRAG_END` is
 `DRAG_DONE`, with the action done, 0 for none. The offer is copied at the
 start and kept until then.
 
+## The clipboard and the primary selection
+
+Both, in the four formats drag and drop carries: files, text, a PNG and
+HTML (`text/html`, a `NAMED` format, asked for with
+`clipboard_request_named`). Copying sends the window manager only which
+formats there are (`SEL_OFFER`) and keeps a copy of the offer; when another
+program pastes, the window manager asks for the one format it wants
+(`SEL_SEND`) and the bytes go in a segment (`SEL_PUT`) it hands on as it is
+(`SEL_DATA`) — what is offered on demand, an image's PNG, is made only then.
+Pasting asks for a format (`SEL_GET`; 0 for which there are). Files arrive
+as `text/uri-list`, as elsewhere. Only the focused window is given the data,
+as the window manager wants. `clipboard_watch.follow` asks for `SEL_CHANGED`,
+a `CLIPBOARD_CHANGED` with the selection and its formats. The primary is
+what the toolkit fills by selecting and pastes with the middle button. A
+selection is the window's while it is open: when it closes, the selection is
+empty, as on X11 with no clipboard manager.
+
 ## Opening a file
 
 `window/open.cst` hands a file's path to the window manager
@@ -99,8 +116,8 @@ family or an application by its own name. They are one size, 56 pixels.
 
 ## What it does not have
 
-No primary selection, and the clipboard is text: the window manager keeps
-one string. No transparency: the window manager composes opaque content. No
+No named formats other than `text/html`, and no DIB beside a PNG. No
+transparency: the window manager composes opaque content. No
 scale: one pixel is one pixel.
 
 ## Fonts
@@ -115,5 +132,5 @@ root lives in memory and is made again at every boot.
 
 `tools/causticos/run.sh` builds tests for `caustic-x86_64`, puts them on a
 root image beside the repository's `testdata/` and runs them in one headless
-boot of QEMU. `drag_test`, `open_test` and `look_test` play the window
-manager on a channel of their own.
+boot of QEMU. `clip_test`, `drag_test`, `open_test` and `look_test` play the
+window manager on a channel of their own.

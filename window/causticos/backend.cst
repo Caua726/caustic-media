@@ -133,12 +133,17 @@ struct Native {
     popup_h  as i64;
     dismissed as i32;
     grab     as i32;
-    // The clipboard asked for, and what came.
+    // The clipboard or the primary selection asked for, and what came.
     clip_pending as i32;
     clip_ready   as i32;
     clip_format  as i32;
-    _pad0        as i32;
+    clip_offered as i32;   // the formats it has, transfer's bits
+    clip_which   as i64;   // SEL_CLIPBOARD or SEL_PRIMARY
+    clip_want    as i64;   // the DND_* format asked for, 0 for which it has
     clip         as transfer.Bytes;
+    clip_names   as transfer.Names;   // NAMED: text/html, when it has it
+    // What it copied to each selection, kept to give when asked (SEL_SEND).
+    held         as [2]transfer.Offer;
     // Text input.
     ti_on      as i32;
     ti_purpose as i32;
@@ -404,26 +409,31 @@ fn _take_segment(n as *Native, len as i64, b as *transfer.Bytes) as i32 {
     return ok;
 }
 
-// What was dropped as paths: one a line, each kept NUL-ended.
-fn _drop_paths(n as *Native) as void {
-    transfer.bytes_clear(&n.drop_paths);
-    n.drop_count = 0;
+// Paths one a line, as the protocol carries them, each kept NUL-ended in
+// out: how many.
+fn _paths(src as *transfer.Bytes, out as *transfer.Bytes) as i64 {
+    transfer.bytes_clear(out);
+    let is i64 as count with mut = 0;
     let is i64 as i with mut = 0;
-    while (i < n.drop.len) {
+    while (i < src.len) {
         let is i64 as j with mut = i;
-        while (j < n.drop.len && n.drop.data[j] != cast(u8, 10)) { j = j + 1; }
+        while (j < src.len && src.data[j] != cast(u8, 10)) { j = j + 1; }
         let is i64 as end with mut = j;
-        if (end > i && n.drop.data[end - 1] == cast(u8, 13)) { end = end - 1; }
+        if (end > i && src.data[end - 1] == cast(u8, 13)) { end = end - 1; }
         if (end > i) {
             let is [1]u8 as z;
             z[0] = cast(u8, 0);
-            transfer.append(&n.drop_paths, cast(*u8, cast(i64, n.drop.data) + i), end - i);
-            transfer.append(&n.drop_paths, cast(*u8, &z[0]), 1);
-            n.drop_count = n.drop_count + 1;
+            transfer.append(out, cast(*u8, cast(i64, src.data) + i), end - i);
+            transfer.append(out, cast(*u8, &z[0]), 1);
+            count = count + 1;
         }
         i = j + 1;
     }
+    return count;
 }
+
+// What was dropped as paths.
+fn _drop_paths(n as *Native) as void { n.drop_count = _paths(&n.drop, &n.drop_paths); }
 
 // The protocol's formats as transfer's bits: HTML is a named format there,
 // text/html.
@@ -440,8 +450,9 @@ let is *u8 as _HTML with imut = "text/html";
 
 // --- A drag out ---
 
-// The offer's format f (a DND_* bit) as the protocol carries it, into b: 1,
-// or 0 when the offer has none or it could not be made.
+// The offer's format f (a DND_* bit) as the protocol carries it, into b — a
+// drag's, or a selection's: 1, or 0 when the offer has none or it could not
+// be made (what is offered on demand is made here).
 fn _drag_bytes(o as *transfer.Offer, f as i64, b as *transfer.Bytes) as i32 {
     transfer.bytes_clear(b);
     if (f == p.DND_FILES) {
@@ -505,6 +516,63 @@ fn _drag_send(n as *Native, f as i64) as void {
         p.send(n.chan, p.DRAG_DATA, f, 0, 0);
     }
     transfer.bytes_free(&b);
+}
+
+// --- The selections ---
+
+// SEL_SEND: format f of selection which, from what was copied to it.
+fn _sel_send(n as *Native, f as i64, which as i64) as void {
+    let is transfer.Bytes as b;
+    transfer.bytes_init(&b);
+    if ((which == p.SEL_CLIPBOARD || which == p.SEL_PRIMARY) && _drag_bytes(&n.held[which], f, &b) == 1) {
+        _send_segment(n.chan, p.SEL_PUT, f, b.data, b.len, which);
+    } else {
+        p.send(n.chan, p.SEL_PUT, f, 0, which);
+    }
+    transfer.bytes_free(&b);
+}
+
+// SEL_DATA: the answer to what was asked — its segment taken even when
+// nobody waits for it, so that the channel's one slot is free again.
+fn _sel_data(n as *Native, m as *i64) as void {
+    let is i64 as which = m[3] & 0xFF;
+    let is i64 as formats = (m[3] >> 8) & 0xFFFF;
+    if (n.clip_pending == 0 || which != n.clip_which || (m[1] != 0 && m[1] != n.clip_want)) {
+        if (m[2] > 0) {
+            let is i64 as fd = os.caustic.fd_recv(n.chan);
+            if (fd >= 0) { os.caustic.close(fd); }
+        }
+        return;
+    }
+    n.clip_pending = 0;
+    n.clip_ready = 1;
+    n.clip_format = 0;
+    n.clip_offered = _drop_bits(formats);
+    transfer.names_clear(&n.clip_names);
+    if ((formats & p.DND_HTML) != 0) { transfer.names_add(&n.clip_names, _HTML, 9); }
+    if (_take_segment(n, m[2], &n.clip) == 0 || m[1] == 0 || n.clip.len == 0) {
+        transfer.bytes_clear(&n.clip);
+        return;
+    }
+    if (m[1] == p.DND_TEXT) { n.clip_format = transfer.TEXT; }
+    else if (m[1] == p.DND_PNG) { n.clip_format = transfer.PNG; }
+    else if (m[1] == p.DND_HTML) { n.clip_format = transfer.NAMED; }
+    else if (m[1] == p.DND_FILES) {
+        // As text/uri-list, what the files are elsewhere.
+        let is transfer.Bytes as paths;
+        transfer.bytes_init(&paths);
+        let is transfer.Offer as o;
+        transfer.offer_init(&o);
+        let is i64 as count = _paths(&n.clip, &paths);
+        if (count > 0 && transfer.offer_files(&o, paths.data, count) == 1
+            && transfer.bytes_set(&n.clip, o.uris.data, o.uris.len) == 1) {
+            n.clip_format = transfer.FILES;
+        } else {
+            transfer.bytes_clear(&n.clip);
+        }
+        transfer.offer_free(&o);
+        transfer.bytes_free(&paths);
+    }
 }
 
 // A program that speaks the window manager's protocol beside the toolkit —
@@ -588,11 +656,23 @@ fn _handle(n as *Native, m as *i64) as void {
         }
         return;
     }
+    if (kind == p.SEL_DATA) { _sel_data(n, m); return; }
+    if (kind == p.SEL_SEND) { _sel_send(n, m[1], m[2]); return; }
+    if (kind == p.SEL_CHANGED) {
+        let is i32 as bits with mut = _drop_bits(m[1]);
+        if ((m[1] & p.DND_HTML) != 0) { bits = bits | transfer.HTML; }
+        _emit(n, event.CLIPBOARD_CHANGED, kind, 0, 0, 0, 0);
+        let is *event.Event as e = &n.events[(n.ev_head + n.ev_len - 1) % MAX_EVENTS];
+        e.state = cast(i32, m[2]);
+        e.drop = bits;
+        return;
+    }
     if (kind == p.CLIP_DATA) {
-        n.clip_pending = 0;
-        n.clip_ready = 1;
-        n.clip_format = 0;
-        if (_take_segment(n, m[1], &n.clip) == 1 && n.clip.len > 0) { n.clip_format = transfer.TEXT; }
+        // The text-only answer, asked by nothing here: its segment let go.
+        if (m[1] > 0) {
+            let is i64 as fd = os.caustic.fd_recv(n.chan);
+            if (fd >= 0) { os.caustic.close(fd); }
+        }
         return;
     }
     if (kind == p.IME_PREEDIT) {
@@ -922,6 +1002,9 @@ fn _free(n as *Native) as void {
     if (cast(i64, n.pixels) != 0) { mem.core.munmap(n.pixels, n.pix_bytes); }
     if (cast(i64, n.input) != 0) { ie.destroy(n.input); }
     transfer.bytes_free(&n.clip);
+    transfer.names_free(&n.clip_names);
+    transfer.offer_free(&n.held[0]);
+    transfer.offer_free(&n.held[1]);
     transfer.bytes_free(&n.drop);
     transfer.bytes_free(&n.drop_paths);
     transfer.names_free(&n.drag_names);
@@ -1394,40 +1477,72 @@ fn text_input_reset(w as *Window) as i32 {
     return _text_input(n);
 }
 
-// --- The clipboard: text, the window manager's ---
+// --- The clipboard and the primary selection ---
+//
+// Copying says to the window manager which formats there are (SEL_OFFER) and
+// keeps a copy of the offer, the bytes given only when another program
+// pastes (SEL_SEND), in the one format it pastes. Pasting asks for a format
+// (SEL_GET) and SEL_DATA brings it.
 
-fn clipboard_set(w as *Window, o as *transfer.Offer) as i32 {
+fn clipboard_set(w as *Window, which as i32, o as *transfer.Offer) as i32 {
     let is *Native as n = w.n;
     if (cast(i64, n) == 0 || n.alive == 0) { return 0; }
-    if ((o.formats & transfer.TEXT) == 0) { return 0; }
-    if (transfer.offer_is_lazy(o, transfer.TEXT, 0) == 1 && transfer.offer_fill(o, transfer.TEXT, 0) == 0) { return 0; }
-    let is i64 as len = o.text.len;
-    if (len <= 0) { return cast(i32, p.send(n.chan, p.CLIP_SET, 0, 0, 0) == 0); }
-    let is i64 as fd = os.caustic.seg_create((len + 4095) / 4096, 0);
-    if (fd < 0) { return 0; }
-    if (os.caustic.seg_write(fd, 0, o.text.data, len) < 0) {
-        os.caustic.close(fd);
-        return 0;
-    }
-    let is i64 as sent = os.caustic.fd_send(n.chan, fd);
-    os.caustic.close(fd);
-    if (sent != 0) { return 0; }
-    return cast(i32, p.send(n.chan, p.CLIP_SET, len, 0, 0) == 0);
+    if (which != 0 && which != 1) { return 0; }
+    let is i64 as formats = _drag_formats(o);
+    if (formats == 0) { return 0; }
+    if (transfer.offer_copy(&n.held[which], o) == 0) { return 0; }
+    return cast(i32, p.send(n.chan, p.SEL_OFFER, formats, cast(i64, which), 0) == 0);
 }
 
-fn clipboard_request(w as *Window, format as i32) as i32 {
-    let is *Native as n = w.n;
-    if (cast(i64, n) == 0 || n.alive == 0) { return 0; }
-    if (format != 0 && format != transfer.TEXT) { return 0; }
+fn _sel_get(n as *Native, which as i32, f as i64) as i32 {
+    if (which != 0 && which != 1) { return 0; }
     n.clip_ready = 0;
     n.clip_pending = 1;
-    return cast(i32, p.send(n.chan, p.CLIP_GET, 0, 0, 0) == 0);
+    n.clip_which = cast(i64, which);
+    n.clip_want = f;
+    if (p.send(n.chan, p.SEL_GET, f, cast(i64, which), 0) != 0) { n.clip_pending = 0; return 0; }
+    return 1;
+}
+
+fn clipboard_request(w as *Window, which as i32, format as i32) as i32 {
+    let is *Native as n = w.n;
+    if (cast(i64, n) == 0 || n.alive == 0) { return 0; }
+    let is i64 as f with mut = 0;
+    if (format == transfer.TEXT) { f = p.DND_TEXT; }
+    else if (format == transfer.PNG) { f = p.DND_PNG; }
+    else if (format == transfer.FILES) { f = p.DND_FILES; }
+    else if (format != 0) { return 0; }
+    return _sel_get(n, which, f);
+}
+
+// text/html is the one named format the protocol carries.
+fn clipboard_request_named(w as *Window, which as i32, name as *u8, nn as i64) as i32 {
+    let is *Native as n = w.n;
+    if (cast(i64, n) == 0 || n.alive == 0) { return 0; }
+    if (nn != 9) { return 0; }
+    let is i64 as k with mut = 0;
+    while (k < 9) {
+        if (name[k] != _HTML[k]) { return 0; }
+        k = k + 1;
+    }
+    return _sel_get(n, which, p.DND_HTML);
+}
+
+// Every change of either selection said from now on (CLIPBOARD_CHANGED).
+fn follow_clipboard(w as *Window) as i32 {
+    let is *Native as n = w.n;
+    if (cast(i64, n) == 0 || n.alive == 0) { return 0; }
+    return cast(i32, p.send(n.chan, p.SEL_WATCH, 1, 0, 0) == 0);
 }
 
 fn clipboard_ready(w as *Window) as i32 { if (cast(i64, w.n) == 0) { return 0; } return w.n.clip_ready; }
 fn clipboard_pending(w as *Window) as i32 { if (cast(i64, w.n) == 0) { return 0; } return w.n.clip_pending; }
 fn clipboard_format(w as *Window) as i32 { if (cast(i64, w.n) == 0) { return 0; } return w.n.clip_format; }
-fn clipboard_offered(w as *Window) as i32 { if (cast(i64, w.n) == 0) { return 0; } return w.n.clip_format; }
+fn clipboard_offered(w as *Window) as i32 { if (cast(i64, w.n) == 0) { return 0; } return w.n.clip_offered; }
+fn clipboard_offered_names(w as *Window) as *transfer.Names {
+    if (cast(i64, w.n) == 0 || w.n.clip_names.n == 0) { return cast(*transfer.Names, 0); }
+    return &w.n.clip_names;
+}
 fn clipboard_data(w as *Window) as *u8 {
     if (cast(i64, w.n) == 0 || w.n.clip.len == 0) { return ""; }
     return w.n.clip.data;
