@@ -1,0 +1,1221 @@
+// ui/syntax/engine.cst — source text sorted into classes, a line at a time.
+//
+// A language is a table: states, each a list of rules tried in order at every
+// place of a line, and the class of what no rule takes there. A rule matches
+// something — a literal, a word, a number, a run of characters, a quoted
+// stretch, a key before its separator, a heredoc's start — gives it a class
+// (style.SYN_*), and may change the state: push another one (a string, a
+// comment, an embedded language), pop back out of it, or go to another in its
+// place. What a line ends in is the stack of states it leaves open, with what
+// each remembers (a heredoc's word, a fence's length); a line is scanned from
+// the stack the one before ended in, so a text view asks again only the lines
+// an edit touched and those after them until one ends as it did.
+//
+// Stacks are interned: what a line ends in is a number, the same number for
+// the same stack, which the text view compares and keeps one of per line.
+// Number 0 is nothing open: the language's root.
+//
+// A state can guard what is under it: rules marked F_GUARD are tried before
+// anything inside it, wherever it is on the stack — a Markdown fence's closing
+// line ends the fence whatever the code in it left open, and </script> ends a
+// script inside a string as a browser ends it.
+//
+// The languages themselves are ui/syntax/*.cst, built with the functions here
+// the first time anything asks (ui/syntax.cst). Everything they make is kept
+// in tables mapped once, for the life of the program.
+use "std/mem.cst" as mem;
+use "../style.cst" as style;
+use "../../text/layout/model.cst" as model;
+
+// --- What a rule matches ---
+
+let is i64 as R_LIT        with imut = 1;    // a: the literal
+let is i64 as R_LINE       with imut = 2;    // a, then the rest of the line
+let is i64 as R_WORD       with imut = 3;    // a word: its class the language's word list's, or what W_* flags find, or cls
+let is i64 as R_NUMBER     with imut = 4;    // a number, as most languages write one
+let is i64 as R_SET        with imut = 5;    // a run of the characters in a
+let is i64 as R_ESCAPE     with imut = 6;    // a, then one escape: \n, \x41, \u{1F600}, \012
+let is i64 as R_UNTIL      with imut = 7;    // a, to b on the same line; esc skips the byte after it
+let is i64 as R_KEY        with imut = 8;    // a key: a word, then one of the separators in a, not followed by any of b
+let is i64 as R_PREFIX     with imut = 9;    // a, then one or more of the characters b names ("a-zA-Z_")
+let is i64 as R_HEREDOC    with imut = 10;   // <<WORD, <<-'WORD', <<"WORD": pushes target, remembering WORD
+let is i64 as R_HEREDOC_END with imut = 11;  // a line that is that WORD
+let is i64 as R_FENCE      with imut = 12;   // ``` or ~~~ and its info: pushes target, and the language named
+let is i64 as R_FENCE_END  with imut = 13;   // the same fence again, as long or longer
+let is i64 as R_LINK       with imut = 14;   // [text](where), ![text](where), [text][ref]
+let is i64 as R_INCLUDE    with imut = 15;   // target's rules, here
+
+// --- Where it may match ---
+
+let is i64 as F_BOL     with imut = 1;      // at the line's start only
+let is i64 as F_FIRST   with imut = 2;      // only blanks before it on the line
+let is i64 as F_FOLD    with imut = 4;      // a literal in any case
+let is i64 as F_GUARD   with imut = 8;      // tried wherever its state is on the stack (see above)
+let is i64 as F_AFTER_BLANK with imut = 16; // at the line's start or after a blank
+let is i64 as F_ALONE   with imut = 32;     // not followed by a word's character: a literal that is a word
+let is i64 as F_OPEN    with imut = 64;     // R_UNTIL: b missing, to the line's end
+let is i64 as F_FLANK   with imut = 128;    // R_UNTIL: a not followed by a blank, b not after one (emphasis)
+let is i64 as F_BOUND   with imut = 256;    // not after a word's character
+let is i64 as F_SPACED  with imut = 512;    // R_KEY: the key may have blanks in it
+let is i64 as F_TIGHT   with imut = 1024;   // R_KEY: no blank before the separator
+let is i64 as F_QUOTED  with imut = 2048;   // R_KEY: the key is a quoted string (a's first byte quotes it... see key())
+let is i64 as F_HEXWORD with imut = 4096;   // R_NUMBER: a bare 6 or 8 hex digits too, a colour
+let is i64 as F_NOBLANK with imut = 8192;   // R_UNTIL: no blank between a and b
+let is i64 as F_KEEP    with imut = 262144;  // a guard that leaves what is above its state open (see above)
+
+// --- What a word may be, beyond the language's list (R_WORD's flags) ---
+
+let is i64 as W_CALLS   with imut = 16384;   // followed by '(': a function
+let is i64 as W_CAPS    with imut = 32768;   // ALL_CAPS, two letters or more: a constant
+let is i64 as W_CAMEL   with imut = 65536;   // Capitalised, a lower case letter in it: a type
+let is i64 as W_T       with imut = 131072;  // ending in _t: a type
+
+// --- What a rule does to the state ---
+
+let is i64 as ACT_NONE with imut = 0;
+let is i64 as ACT_PUSH with imut = 1;
+let is i64 as ACT_POP  with imut = 2;
+let is i64 as ACT_GOTO with imut = 3;        // the state in place of the one on top
+
+// --- A state's ways ---
+
+let is i64 as S_EOL_POP  with imut = 1;      // a line's end closes it: a string that cannot go on
+let is i64 as S_CONTINUE with imut = 2;      // unless the line ends in a backslash
+
+let is i64 as PLAIN with imut = 0 - 1;       // no class: the text's own colour
+
+let is i64 as MAX_LANGS  with imut = 24;
+let is i64 as MAX_STATES with imut = 160;
+let is i64 as MAX_RULES  with imut = 640;
+let is i64 as MAX_WORDS  with imut = 1280;
+let is i64 as WORD_HASH  with imut = 2048;   // buckets, a power of two
+let is i64 as POOL       with imut = 12288;
+let is i64 as MAX_DEPTH  with imut = 16;
+let is i64 as STACK_HASH with imut = 1024;
+
+struct Rule {
+    kind   as i64;
+    flags  as i64;
+    a      as i64;   // pool offsets and lengths
+    an     as i64;
+    b      as i64;
+    bn     as i64;
+    esc    as i64;   // R_UNTIL's escape byte; -1 for none
+    cls    as i64;
+    act    as i64;
+    target as i64;
+    next   as i64;   // its state's next rule; -1 for the last
+    owner  as i64;   // its state
+}
+
+struct State {
+    lang   as i64;
+    cls    as i64;
+    flags  as i64;
+    first  as i64;
+    last   as i64;
+    guards as i64;   // how many of its rules are guards
+}
+
+struct Lang {
+    name    as i64;   // pool offsets, each zero-terminated
+    nn      as i64;
+    aliases as i64;   // what find() takes for it, space-separated, lower case
+    nal     as i64;
+    files   as i64;   // patterns of the paths it is: "*.c *.h", "Makefile", "/etc/profile"
+    nfi     as i64;
+    bangs   as i64;   // interpreters a #! line names
+    nba     as i64;
+    reject  as i64;   // a first byte of the text it never starts with
+    nre     as i64;
+    root    as i64;
+    fold    as i64;   // its words found in any case
+    start   as [4]i64;   // bytes a word starts with
+    part    as [4]i64;   // and goes on with
+}
+
+struct Word {
+    lang as i64;
+    off  as i64;
+    n    as i64;
+    cls  as i64;
+    next as i64;     // in its bucket; -1 for the last
+}
+
+// An interned stack.
+struct Stack {
+    depth as i64;
+    hash  as i64;
+    next  as i64;    // in its bucket
+    st    as [16]i64;
+    aux   as [16]i64;
+}
+
+struct Tables {
+    rules   as [640]Rule;
+    states  as [160]State;
+    langs   as [24]Lang;
+    words   as [1280]Word;
+    buckets as [2048]i64;
+    pool    as [12288]u8;
+    sbucket as [1024]i64;
+}
+
+let is *Tables as _t with mut;
+let is i64 as _nrules with mut = 0;
+let is i64 as _nstates with mut = 0;
+let is i64 as _nlangs with mut = 0;    // ids 1 to _nlangs
+let is i64 as _nwords with mut = 0;
+let is i64 as _npool with mut = 0;
+let is *Stack as _stacks with mut;
+let is i64 as _nstacks with mut = 0;
+let is i64 as _stack_cap with mut = 0;
+let is i32 as _ready with mut = 0;
+let is i32 as _broken with mut = 0;   // memory refused: everything is plain
+
+// The tables mapped, once. 1, or 0 when memory is refused.
+fn ready() as i32 {
+    if (_ready == 1) { return 1; }
+    if (_broken == 1) { return 0; }
+    _t = cast(*Tables, mem.core.mmap_anon(sizeof(Tables)));
+    if (cast(i64, _t) <= 0) {
+        _broken = 1;
+        return 0;
+    }
+    let is i64 as i with mut = 0;
+    while (i < WORD_HASH) {
+        _t.buckets[i] = 0 - 1;
+        i = i + 1;
+    }
+    i = 0;
+    while (i < STACK_HASH) {
+        _t.sbucket[i] = 0 - 1;
+        i = i + 1;
+    }
+    _npool = 1;   // offset 0: the empty string
+    _t.pool[0] = cast(u8, 0);
+    _ready = 1;
+    // Stack 0: nothing open.
+    let is Stack as none;
+    mem.memset(cast(*u8, &none), 0, sizeof(Stack));
+    if (_intern(&none) != 0) {
+        _broken = 1;
+        _ready = 0;
+        return 0;
+    }
+    return 1;
+}
+
+fn _len(s as *u8) as i64 {
+    if (cast(i64, s) == 0) { return 0; }
+    let is i64 as n with mut = 0;
+    while (s[n] != cast(u8, 0)) { n = n + 1; }
+    return n;
+}
+
+// s, n bytes, kept zero-terminated: its offset, 0 when there is no room.
+fn _keep(s as *u8, n as i64) as i64 {
+    if (n <= 0) { return 0; }
+    if (_npool + n + 1 > POOL) { return 0; }
+    let is i64 as off = _npool;
+    mem.memcpy(cast(*u8, cast(i64, &_t.pool[0]) + off), s, n);
+    _t.pool[off + n] = cast(u8, 0);
+    _npool = _npool + n + 1;
+    return off;
+}
+
+fn _at(off as i64) as *u8 { return cast(*u8, cast(i64, &_t.pool[0]) + off); }
+
+fn _lower(c as i64) as i64 {
+    if (c >= 65 && c <= 90) { return c + 32; }
+    return c;
+}
+
+fn _has(set as *i64, c as i64) as i32 {
+    return cast(i32, (set[c >> 6] >> (c & 63)) & 1);
+}
+
+fn _add(set as *i64, c as i64) as void {
+    set[c >> 6] = set[c >> 6] | (1 << (c & 63));
+}
+
+// A set from spec: its characters, "a-z" for a range of them, a "-" of its own
+// last. Every byte from
+// 0x80 up (what UTF-8 writes letters past ASCII with) when spec has "\x80".
+fn _set_of(set as *i64, spec as *u8) as void {
+    set[0] = 0;
+    set[1] = 0;
+    set[2] = 0;
+    set[3] = 0;
+    let is i64 as n = _len(spec);
+    let is i64 as i with mut = 0;
+    while (i < n) {
+        let is i64 as c = cast(i64, spec[i]);
+        if (i + 2 < n && spec[i + 1] == cast(u8, 45)) {
+            let is i64 as e = cast(i64, spec[i + 2]);
+            let is i64 as k with mut = c;
+            while (k <= e) {
+                _add(set, k);
+                k = k + 1;
+            }
+            i = i + 3;
+        } else {
+            if (c == 128) {
+                let is i64 as k with mut = 128;
+                while (k < 256) {
+                    _add(set, k);
+                    k = k + 1;
+                }
+            } else {
+                _add(set, c);
+            }
+            i = i + 1;
+        }
+    }
+}
+
+// --- Building a language ---
+
+fn _lang(id as i64) as *Lang { return &_t.langs[id]; }
+fn _state(s as i64) as *State { return &_t.states[s]; }
+fn _rule(r as i64) as *Rule { return &_t.rules[r]; }
+
+// A state of language l: what no rule takes in it is cls (PLAIN for none).
+// Its number, or -1 for no room.
+fn state(l as i64, cls as i64, flags as i64) as i64 {
+    if (_ready == 0 || _nstates >= MAX_STATES) { return 0 - 1; }
+    let is i64 as s = _nstates;
+    _nstates = _nstates + 1;
+    let is *State as st = _state(s);
+    st.lang = l;
+    st.cls = cls;
+    st.flags = flags;
+    st.first = 0 - 1;
+    st.last = 0 - 1;
+    st.guards = 0;
+    return s;
+}
+
+// A language: its name as a person reads it, the names find() takes for it,
+// the paths it is (patterns, space-separated: "*.c *.h", "Makefile",
+// "/etc/profile"; a pattern with a '/' is the whole path's), the interpreters
+// a "#!" line names for it. Words start with a letter or '_' and go on with
+// digits too, until set_words says otherwise. Its id, from 1, or 0 for no
+// room.
+fn lang(name as *u8, aliases as *u8, files as *u8, bangs as *u8) as i64 {
+    if (ready() == 0 || _nlangs + 1 >= MAX_LANGS) { return 0; }
+    let is i64 as id = _nlangs + 1;
+    let is *Lang as l = _lang(id);
+    mem.memset(cast(*u8, l), 0, sizeof(Lang));
+    l.nn = _len(name);
+    l.name = _keep(name, l.nn);
+    l.nal = _len(aliases);
+    l.aliases = _keep(aliases, l.nal);
+    l.nfi = _len(files);
+    l.files = _keep(files, l.nfi);
+    l.nba = _len(bangs);
+    l.bangs = _keep(bangs, l.nba);
+    _set_of(cast(*i64, &l.start), "a-zA-Z_\x80");
+    _set_of(cast(*i64, &l.part), "a-zA-Z0-9_\x80");
+    let is i64 as root = state(id, PLAIN, 0);
+    if (root < 0) { return 0; }
+    l.root = root;
+    _nlangs = id;
+    return id;
+}
+
+// Language l's first state: where its text starts, what nothing open is.
+fn root(l as i64) as i64 { return _lang(l).root; }
+
+// What a word of l starts with and goes on with: sets of characters, "a-z"
+// for a range.
+fn set_words(l as i64, start as *u8, part as *u8) as void {
+    _set_of(cast(*i64, &_lang(l).start), start);
+    _set_of(cast(*i64, &_lang(l).part), part);
+}
+
+// l's words found whatever their case: HTML's tags, CSS's properties.
+fn set_fold(l as i64, on as i64) as void { _lang(l).fold = on; }
+
+// Bytes l's text never starts with (its first not a blank): a ".cst" that
+// starts with '#' is a configuration, not Caustic.
+fn set_reject(l as i64, chars as *u8) as void {
+    _lang(l).nre = _len(chars);
+    _lang(l).reject = _keep(chars, _lang(l).nre);
+}
+
+fn _hash(l as i64, s as *u8, n as i64, fold as i64) as i64 {
+    let is i64 as h with mut = 2166136261 + l * 16777619;
+    let is i64 as i with mut = 0;
+    while (i < n) {
+        let is i64 as c with mut = cast(i64, s[i]);
+        if (fold == 1) { c = _lower(c); }
+        h = (h ^ c) * 16777619;
+        h = h & 4294967295;
+        i = i + 1;
+    }
+    return h;
+}
+
+fn _same(a as *u8, b as *u8, n as i64, fold as i64) as i32 {
+    let is i64 as i with mut = 0;
+    while (i < n) {
+        let is i64 as x with mut = cast(i64, a[i]);
+        let is i64 as y with mut = cast(i64, b[i]);
+        if (fold == 1) {
+            x = _lower(x);
+            y = _lower(y);
+        }
+        if (x != y) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+// The class of word s, n bytes, in l's list; PLAIN when it is not there.
+fn word_class(l as i64, s as *u8, n as i64) as i64 {
+    if (_ready == 0 || n <= 0) { return PLAIN; }
+    let is i64 as fold = _lang(l).fold;
+    let is i64 as w with mut = _t.buckets[_hash(l, s, n, fold) & (WORD_HASH - 1)];
+    while (w >= 0) {
+        let is *Word as e = &_t.words[w];
+        if (e.lang == l && e.n == n && _same(_at(e.off), s, n, fold) == 1) { return e.cls; }
+        w = e.next;
+    }
+    return PLAIN;
+}
+
+// Words of l in class cls: list, space-separated. A word already listed keeps
+// its first class.
+fn words(l as i64, cls as i64, list as *u8) as void {
+    if (_ready == 0) { return; }
+    let is i64 as n = _len(list);
+    let is i64 as i with mut = 0;
+    while (i < n) {
+        while (i < n && (list[i] == cast(u8, 32) || list[i] == cast(u8, 10))) { i = i + 1; }
+        let is i64 as s = i;
+        while (i < n && list[i] != cast(u8, 32) && list[i] != cast(u8, 10)) { i = i + 1; }
+        if (i > s && _nwords < MAX_WORDS) {
+            let is *u8 as wp = cast(*u8, cast(i64, list) + s);
+            if (word_class(l, wp, i - s) == PLAIN) {
+                let is i64 as off = _keep(wp, i - s);
+                if (off > 0) {
+                    let is i64 as b = _hash(l, wp, i - s, _lang(l).fold) & (WORD_HASH - 1);
+                    let is *Word as e = &_t.words[_nwords];
+                    e.lang = l;
+                    e.off = off;
+                    e.n = i - s;
+                    e.cls = cls;
+                    e.next = _t.buckets[b];
+                    _t.buckets[b] = _nwords;
+                    _nwords = _nwords + 1;
+                }
+            }
+        }
+    }
+}
+
+// A rule at the end of state s's: its number, or -1 for no room.
+fn rule(s as i64, kind as i64, flags as i64, a as *u8, b as *u8, cls as i64, act as i64, target as i64) as i64 {
+    if (_ready == 0 || s < 0 || _nrules >= MAX_RULES) { return 0 - 1; }
+    let is i64 as r = _nrules;
+    _nrules = _nrules + 1;
+    let is *Rule as ru = _rule(r);
+    ru.kind = kind;
+    ru.flags = flags;
+    ru.an = _len(a);
+    ru.a = _keep(a, ru.an);
+    ru.bn = _len(b);
+    ru.b = _keep(b, ru.bn);
+    ru.esc = 0 - 1;
+    ru.cls = cls;
+    ru.act = act;
+    ru.target = target;
+    ru.next = 0 - 1;
+    ru.owner = s;
+    let is *State as st = _state(s);
+    if (st.last < 0) {
+        st.first = r;
+    } else {
+        _rule(st.last).next = r;
+    }
+    st.last = r;
+    if ((flags & F_GUARD) != 0) { st.guards = st.guards + 1; }
+    return r;
+}
+
+// The forms rules mostly take.
+fn lit(s as i64, a as *u8, cls as i64, flags as i64) as i64 { return rule(s, R_LIT, flags, a, "", cls, ACT_NONE, 0); }
+fn push(s as i64, a as *u8, cls as i64, target as i64, flags as i64) as i64 { return rule(s, R_LIT, flags, a, "", cls, ACT_PUSH, target); }
+fn pop(s as i64, a as *u8, cls as i64, flags as i64) as i64 { return rule(s, R_LIT, flags, a, "", cls, ACT_POP, 0); }
+fn line(s as i64, a as *u8, cls as i64, flags as i64) as i64 { return rule(s, R_LINE, flags, a, "", cls, ACT_NONE, 0); }
+fn word(s as i64, cls as i64, flags as i64) as i64 { return rule(s, R_WORD, flags, "", "", cls, ACT_NONE, 0); }
+fn number(s as i64, flags as i64) as i64 { return rule(s, R_NUMBER, flags, "", "", style.SYN_NUMBER, ACT_NONE, 0); }
+fn chars(s as i64, set as *u8, cls as i64) as i64 { return rule(s, R_SET, 0, set, "", cls, ACT_NONE, 0); }
+fn escape(s as i64, a as *u8, cls as i64) as i64 { return rule(s, R_ESCAPE, 0, a, "", cls, ACT_NONE, 0); }
+fn prefix(s as i64, a as *u8, set as *u8, cls as i64, flags as i64) as i64 { return rule(s, R_PREFIX, flags, a, set, cls, ACT_NONE, 0); }
+fn include(s as i64, from as i64) as i64 { return rule(s, R_INCLUDE, 0, "", "", PLAIN, ACT_NONE, from); }
+
+// a to b on one line, in cls; esc, when not -1, keeps the byte after it in.
+fn until(s as i64, a as *u8, b as *u8, esc as i64, cls as i64, flags as i64) as i64 {
+    let is i64 as r = rule(s, R_UNTIL, flags, a, b, cls, ACT_NONE, 0);
+    if (r >= 0) { _rule(r).esc = esc; }
+    return r;
+}
+
+// A key: a word followed by one of the separators seps lists (space-separated),
+// and by none of the characters in after.
+fn key(s as i64, seps as *u8, after as *u8, cls as i64, flags as i64) as i64 {
+    return rule(s, R_KEY, flags, seps, after, cls, ACT_NONE, 0);
+}
+
+// A quoted stretch that is its own state: quote opens it in cls, the same
+// closes it, esc_lead (a backslash, or "" for none) its escapes, in ESCAPE.
+// flags S_EOL_POP for one that ends with its line. Its state.
+fn quoted(s as i64, quote as *u8, esc_lead as *u8, cls as i64, sflags as i64) as i64 {
+    let is i64 as l = _state(s).lang;
+    let is i64 as inside = state(l, cls, sflags);
+    if (_len(esc_lead) > 0) { escape(inside, esc_lead, style.SYN_ESCAPE); }
+    pop(inside, quote, cls, 0);
+    push(s, quote, cls, inside, 0);
+    return inside;
+}
+
+// --- The stacks ---
+
+fn _stack_hash(k as *Stack) as i64 {
+    let is i64 as h with mut = 1469598103 + k.depth * 31;
+    let is i64 as i with mut = 0;
+    while (i < k.depth) {
+        h = ((h ^ k.st[i]) * 16777619) & 4294967295;
+        h = ((h ^ (k.aux[i] & 4294967295)) * 16777619) & 4294967295;
+        h = ((h ^ ((k.aux[i] >> 32) & 4294967295)) * 16777619) & 4294967295;
+        i = i + 1;
+    }
+    return h;
+}
+
+// The number of the stack k: the one it had, or a new one; 0 when memory is
+// refused (as if nothing were open).
+fn _intern(k as *Stack) as i64 {
+    let is i64 as h = _stack_hash(k);
+    let is i64 as b = h & (STACK_HASH - 1);
+    let is i64 as e with mut = _t.sbucket[b];
+    while (e >= 0) {
+        let is *Stack as o = &_stacks[e];
+        if (o.hash == h && o.depth == k.depth) {
+            let is i32 as same with mut = 1;
+            let is i64 as i with mut = 0;
+            while (i < k.depth && same == 1) {
+                if (o.st[i] != k.st[i] || o.aux[i] != k.aux[i]) { same = 0; }
+                i = i + 1;
+            }
+            if (same == 1) { return e; }
+        }
+        e = o.next;
+    }
+    if (_nstacks >= _stack_cap) {
+        let is i64 as c with mut = _stack_cap * 2;
+        if (c < 64) { c = 64; }
+        let is *Stack as q = cast(*Stack, mem.core.mmap_anon(c * sizeof(Stack)));
+        if (cast(i64, q) <= 0) { return 0; }
+        if (_stack_cap > 0) {
+            mem.memcpy(cast(*u8, q), cast(*u8, _stacks), _nstacks * sizeof(Stack));
+            mem.core.munmap(cast(*u8, _stacks), _stack_cap * sizeof(Stack));
+        }
+        _stacks = q;
+        _stack_cap = c;
+    }
+    let is i64 as id = _nstacks;
+    _nstacks = _nstacks + 1;
+    _stacks[id] = *k;
+    _stacks[id].hash = h;
+    _stacks[id].next = _t.sbucket[b];
+    _t.sbucket[b] = id;
+    return id;
+}
+
+// How many stacks have been met: what the states of every text seen cost.
+fn stacks() as i64 { return _nstacks; }
+
+// --- Scanning ---
+
+// One line being scanned: where the spans go.
+struct Scan {
+    text  as *u8;
+    n     as i64;
+    lang  as i64;
+    wl    as i64;    // whose words: the language of the rule tried, or of the state on top
+    spans as *model.Span;
+    cap   as i64;
+    count as i64;
+    lead  as i64;    // the first byte that is not a blank
+    pend  as i64;    // a heredoc's state, its body from the next line on; -1 for none
+    pend_aux as i64;
+    k     as Stack;
+}
+
+fn _top(sc as *Scan) as i64 {
+    if (sc.k.depth == 0) { return _lang(sc.lang).root; }
+    return sc.k.st[sc.k.depth - 1];
+}
+
+fn _aux(sc as *Scan) as i64 {
+    if (sc.k.depth == 0) { return 0; }
+    return sc.k.aux[sc.k.depth - 1];
+}
+
+fn _push(sc as *Scan, s as i64, aux as i64) as void {
+    if (sc.k.depth >= MAX_DEPTH) { return; }
+    sc.k.st[sc.k.depth] = s;
+    sc.k.aux[sc.k.depth] = aux;
+    sc.k.depth = sc.k.depth + 1;
+}
+
+fn _pop(sc as *Scan) as void {
+    if (sc.k.depth > 0) { sc.k.depth = sc.k.depth - 1; }
+}
+
+fn _act(sc as *Scan, r as *Rule) as void {
+    if (r.act == ACT_PUSH) { _push(sc, r.target, 0); }
+    if (r.act == ACT_POP) { _pop(sc); }
+    if (r.act == ACT_GOTO) {
+        _pop(sc);
+        _push(sc, r.target, 0);
+    }
+}
+
+// Bytes a to b in cls: joined to the last span when it goes on from it in the
+// same class. Past cap, nothing more is kept: the state still is.
+fn _emit(sc as *Scan, a as i64, b as i64, cls as i64) as void {
+    if (b <= a || cls < 0) { return; }
+    if (sc.count > 0) {
+        let is *model.Span as last = &sc.spans[sc.count - 1];
+        if (last.end == a && last.style == cls) {
+            last.end = b;
+            return;
+        }
+    }
+    if (sc.count >= sc.cap) { return; }
+    sc.spans[sc.count].start = a;
+    sc.spans[sc.count].end = b;
+    sc.spans[sc.count].style = cls;
+    sc.count = sc.count + 1;
+}
+
+fn _byte(sc as *Scan, i as i64) as i64 {
+    if (i < 0 || i >= sc.n) { return 0 - 1; }
+    return cast(i64, sc.text[i]);
+}
+
+fn _blank(c as i64) as i32 { return cast(i32, c == 32 || c == 9 || c == 13 || c == 12); }
+
+fn _part(sc as *Scan, c as i64) as i32 {
+    if (c < 0) { return 0; }
+    return _has(cast(*i64, &_lang(sc.wl).part), c);
+}
+
+fn _start(sc as *Scan, c as i64) as i32 {
+    if (c < 0) { return 0; }
+    return _has(cast(*i64, &_lang(sc.wl).start), c);
+}
+
+fn _digit(c as i64) as i32 { return cast(i32, c >= 48 && c <= 57); }
+
+fn _hexd(c as i64) as i32 {
+    return cast(i32, (c >= 48 && c <= 57) || (c >= 97 && c <= 102) || (c >= 65 && c <= 70));
+}
+
+fn _alnum(c as i64) as i32 {
+    return cast(i32, (c >= 48 && c <= 57) || (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || c == 95 || c >= 128);
+}
+
+// The bytes of the UTF-8 character at p.
+fn _char_len(sc as *Scan, p as i64) as i64 {
+    let is i64 as c = _byte(sc, p);
+    let is i64 as k with mut = 1;
+    if (c >= 240) { k = 4; } else if (c >= 224) { k = 3; } else if (c >= 192) { k = 2; }
+    if (p + k > sc.n) { k = sc.n - p; }
+    if (k < 1) { k = 1; }
+    return k;
+}
+
+// Whether the n bytes at s are at p of the line; fold for any case.
+fn _is_at(sc as *Scan, p as i64, s as *u8, n as i64, fold as i64) as i32 {
+    if (p + n > sc.n) { return 0; }
+    let is i64 as i with mut = 0;
+    while (i < n) {
+        let is i64 as x with mut = cast(i64, sc.text[p + i]);
+        let is i64 as y with mut = cast(i64, s[i]);
+        if (fold == 1) {
+            x = _lower(x);
+            y = _lower(y);
+        }
+        if (x != y) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+fn _word_end(sc as *Scan, p as i64) as i64 {
+    let is i64 as e with mut = p;
+    while (e < sc.n && _part(sc, _byte(sc, e)) == 1) { e = e + 1; }
+    return e;
+}
+
+// What a word at p to e is, by r's flags and the language's list.
+fn _word_cls(sc as *Scan, r as *Rule, p as i64, e as i64) as i64 {
+    let is *u8 as w = cast(*u8, cast(i64, sc.text) + p);
+    let is i64 as n = e - p;
+    let is i64 as c = word_class(sc.wl, w, n);
+    if (c >= 0) { return c; }
+    if ((r.flags & W_CALLS) != 0) {
+        let is i64 as q with mut = e;
+        while (q < sc.n && _blank(_byte(sc, q)) == 1) { q = q + 1; }
+        if (_byte(sc, q) == 40) { return style.SYN_FUNCTION; }
+    }
+    if ((r.flags & W_T) != 0 && n > 2 && w[n - 2] == cast(u8, 95) && w[n - 1] == cast(u8, 116)) { return style.SYN_TYPE; }
+    let is i64 as upper with mut = 0;
+    let is i64 as lower with mut = 0;
+    let is i64 as i with mut = 0;
+    while (i < n) {
+        let is i64 as ch = cast(i64, w[i]);
+        if (ch >= 65 && ch <= 90) { upper = upper + 1; }
+        if (ch >= 97 && ch <= 122) { lower = lower + 1; }
+        i = i + 1;
+    }
+    if ((r.flags & W_CAPS) != 0 && lower == 0 && upper >= 2) { return style.SYN_CONSTANT; }
+    let is i64 as c0 = cast(i64, w[0]);
+    if ((r.flags & W_CAMEL) != 0 && c0 >= 65 && c0 <= 90 && lower > 0) { return style.SYN_TYPE; }
+    return r.cls;
+}
+
+// A number at p: its end, or p when there is none. Digits with '_' between
+// them, 0x, 0b and 0o, a fraction, an exponent, and the letters after it a
+// language writes there (10u8, 2.5f, 16px, 256M).
+fn _number(sc as *Scan, r as *Rule, p as i64) as i64 {
+    let is i64 as c = _byte(sc, p);
+    if (_part(sc, _byte(sc, p - 1)) == 1) { return p; }
+    let is i64 as q with mut = p;
+    if (_digit(c) == 0) {
+        if ((r.flags & F_HEXWORD) != 0) {
+            let is i64 as e = _word_end(sc, p);
+            let is i64 as k with mut = p;
+            while (k < e && _hexd(_byte(sc, k)) == 1) { k = k + 1; }
+            if (k == e && (e - p == 6 || e - p == 8)) { return e; }
+        }
+        if (c != 46 || _digit(_byte(sc, p + 1)) == 0) { return p; }
+    }
+    let is i64 as n1 = _byte(sc, p + 1);
+    if (c == 48 && (n1 == 120 || n1 == 88)) {
+        q = p + 2;
+        while (q < sc.n && (_hexd(_byte(sc, q)) == 1 || _byte(sc, q) == 95)) { q = q + 1; }
+    } else if (c == 48 && (n1 == 98 || n1 == 66 || n1 == 111 || n1 == 79) && _digit(_byte(sc, p + 2)) == 1) {
+        q = p + 2;
+        while (q < sc.n && (_digit(_byte(sc, q)) == 1 || _byte(sc, q) == 95)) { q = q + 1; }
+    } else {
+        while (q < sc.n && (_digit(_byte(sc, q)) == 1 || _byte(sc, q) == 95)) { q = q + 1; }
+        if (_byte(sc, q) == 46 && _digit(_byte(sc, q + 1)) == 1) {
+            q = q + 1;
+            while (q < sc.n && (_digit(_byte(sc, q)) == 1 || _byte(sc, q) == 95)) { q = q + 1; }
+        }
+        let is i64 as ex = _byte(sc, q);
+        if (ex == 101 || ex == 69) {
+            let is i64 as j with mut = q + 1;
+            if (_byte(sc, j) == 43 || _byte(sc, j) == 45) { j = j + 1; }
+            if (_digit(_byte(sc, j)) == 1) {
+                q = j;
+                while (q < sc.n && _digit(_byte(sc, q)) == 1) { q = q + 1; }
+            }
+        }
+    }
+    // Its suffix: the letters and digits a language puts after a number.
+    while (q < sc.n && _alnum(_byte(sc, q)) == 1 && _byte(sc, q) < 128) { q = q + 1; }
+    if (_byte(sc, q) == 37) { q = q + 1; }   // 50%
+    return q;
+}
+
+// One escape after the lead at p (the lead n bytes): its end.
+fn _escape(sc as *Scan, p as i64) as i64 {
+    if (p >= sc.n) { return p; }
+    let is i64 as c = _byte(sc, p);
+    let is i64 as q with mut = p + 1;
+    if (c == 120) {
+        while (q < sc.n && q < p + 3 && _hexd(_byte(sc, q)) == 1) { q = q + 1; }
+        return q;
+    }
+    if (c == 117 || c == 85) {
+        if (_byte(sc, q) == 123) {
+            while (q < sc.n && _byte(sc, q) != 125) { q = q + 1; }
+            if (q < sc.n) { q = q + 1; }
+            return q;
+        }
+        let is i64 as most with mut = 4;
+        if (c == 85) { most = 8; }
+        while (q < sc.n && q < p + 1 + most && _hexd(_byte(sc, q)) == 1) { q = q + 1; }
+        return q;
+    }
+    if (c >= 48 && c <= 55) {
+        while (q < sc.n && q < p + 3 && _byte(sc, q) >= 48 && _byte(sc, q) <= 55) { q = q + 1; }
+        return q;
+    }
+    return p + _char_len(sc, p);
+}
+
+// Whether c is in the set spec names ("a-zA-Z_").
+fn _in_spec(spec as *u8, n as i64, c as i64) as i32 {
+    let is i64 as i with mut = 0;
+    while (i < n) {
+        let is i64 as x = cast(i64, spec[i]);
+        if (i + 2 < n && spec[i + 1] == cast(u8, 45)) {
+            if (c >= x && c <= cast(i64, spec[i + 2])) { return 1; }
+            i = i + 3;
+        } else {
+            if (x == c) { return 1; }
+            if (x == 128 && c >= 128) { return 1; }
+            i = i + 1;
+        }
+    }
+    return 0;
+}
+
+// A key at p (R_KEY): the key's end, the separator found; p for none.
+fn _key(sc as *Scan, r as *Rule, p as i64) as i64 {
+    let is i64 as e with mut = p;
+    if ((r.flags & F_QUOTED) != 0) {
+        let is i64 as q = _byte(sc, p);
+        if (q != 34 && q != 39) { return p; }
+        e = p + 1;
+        while (e < sc.n && _byte(sc, e) != q) {
+            if (_byte(sc, e) == 92) { e = e + 1; }
+            e = e + 1;
+        }
+        if (e >= sc.n) { return p; }
+        e = e + 1;
+    } else {
+        e = _word_end(sc, p);
+        if (e == p) { return p; }
+        if ((r.flags & F_SPACED) != 0) {
+            let is i64 as m with mut = e;
+            while (m < sc.n) {
+                let is i64 as j with mut = m;
+                while (j < sc.n && _blank(_byte(sc, j)) == 1) { j = j + 1; }
+                let is i64 as k = _word_end(sc, j);
+                if (j == m || k == j) { m = sc.n; } else {
+                    e = k;
+                    m = k;
+                }
+            }
+        }
+    }
+    let is i64 as s with mut = e;
+    if ((r.flags & F_TIGHT) == 0) {
+        while (s < sc.n && _blank(_byte(sc, s)) == 1) { s = s + 1; }
+    }
+    // One of the separators, space-separated in a.
+    let is *u8 as seps = _at(r.a);
+    let is i64 as i with mut = 0;
+    while (i < r.an) {
+        while (i < r.an && seps[i] == cast(u8, 32)) { i = i + 1; }
+        let is i64 as st = i;
+        while (i < r.an && seps[i] != cast(u8, 32)) { i = i + 1; }
+        let is i64 as n = i - st;
+        if (n > 0 && _is_at(sc, s, cast(*u8, cast(i64, seps) + st), n, 0) == 1) {
+            let is i64 as after = _byte(sc, s + n);
+            if (r.bn == 0 || after < 0 || _in_spec(_at(r.b), r.bn, after) == 0) { return e; }
+        }
+    }
+    return p;
+}
+
+// The hash of a heredoc's word: what a line that ends it is.
+fn _word_hash(s as *u8, n as i64) as i64 {
+    let is i64 as h with mut = 1469598103;
+    let is i64 as i with mut = 0;
+    while (i < n) {
+        h = ((h ^ cast(i64, s[i])) * 1099511) & 1152921504606846975;
+        i = i + 1;
+    }
+    return h * 2 + 2;   // never 0, room for the dash below
+}
+
+let is i64 as _finder with mut = 0;
+
+// What finds the language a Markdown fence's info names: f(name, n) gives its
+// number, 0 for none — ui/syntax.cst's find, which sets it.
+fn set_finder(f as i64) as void { _finder = f; }
+
+// Rule r at p of the line, in state s: how many bytes it takes, or -1 for none.
+// It emits what it matched and does what it does to the stack.
+fn _try(sc as *Scan, r as *Rule, p as i64) as i64 {
+    sc.wl = _state(r.owner).lang;
+    if ((r.flags & F_BOL) != 0 && p != 0) { return 0 - 1; }
+    if ((r.flags & F_FIRST) != 0 && p > sc.lead) { return 0 - 1; }
+    if ((r.flags & F_AFTER_BLANK) != 0 && p > 0 && _blank(_byte(sc, p - 1)) == 0) { return 0 - 1; }
+    if ((r.flags & F_BOUND) != 0 && p > 0 && _part(sc, _byte(sc, p - 1)) == 1) { return 0 - 1; }
+    let is i64 as k = r.kind;
+    let is *u8 as a = _at(r.a);
+    let is i64 as fold = cast(i64, (r.flags & F_FOLD) != 0);
+    if (k == R_LIT) {
+        if (r.an == 0 || _is_at(sc, p, a, r.an, fold) == 0) { return 0 - 1; }
+        if ((r.flags & F_ALONE) != 0 && _part(sc, _byte(sc, p + r.an)) == 1) { return 0 - 1; }
+        _emit(sc, p, p + r.an, r.cls);
+        _act(sc, r);
+        return r.an;
+    }
+    if (k == R_LINE) {
+        if (r.an > 0 && _is_at(sc, p, a, r.an, fold) == 0) { return 0 - 1; }
+        if ((r.flags & F_ALONE) != 0 && _part(sc, _byte(sc, p + r.an)) == 1) { return 0 - 1; }
+        _emit(sc, p, sc.n, r.cls);
+        _act(sc, r);
+        if (sc.n == p) { return 0; }
+        return sc.n - p;
+    }
+    if (k == R_WORD) {
+        if (_start(sc, _byte(sc, p)) == 0) { return 0 - 1; }
+        let is i64 as e = _word_end(sc, p);
+        _emit(sc, p, e, _word_cls(sc, r, p, e));
+        _act(sc, r);
+        return e - p;
+    }
+    if (k == R_NUMBER) {
+        let is i64 as e = _number(sc, r, p);
+        if (e == p) { return 0 - 1; }
+        _emit(sc, p, e, r.cls);
+        _act(sc, r);
+        return e - p;
+    }
+    if (k == R_SET) {
+        let is i64 as e with mut = p;
+        while (e < sc.n && _in_spec(a, r.an, _byte(sc, e)) == 1) { e = e + 1; }
+        if (e == p) { return 0 - 1; }
+        _emit(sc, p, e, r.cls);
+        _act(sc, r);
+        return e - p;
+    }
+    if (k == R_ESCAPE) {
+        if (_is_at(sc, p, a, r.an, 0) == 0) { return 0 - 1; }
+        let is i64 as e = _escape(sc, p + r.an);
+        _emit(sc, p, e, r.cls);
+        _act(sc, r);
+        return e - p;
+    }
+    if (k == R_PREFIX) {
+        if (_is_at(sc, p, a, r.an, fold) == 0) { return 0 - 1; }
+        let is i64 as e with mut = p + r.an;
+        while (e < sc.n && _in_spec(_at(r.b), r.bn, _byte(sc, e)) == 1) { e = e + 1; }
+        if (e == p + r.an) { return 0 - 1; }
+        _emit(sc, p, e, r.cls);
+        _act(sc, r);
+        return e - p;
+    }
+    if (k == R_UNTIL) {
+        if (_is_at(sc, p, a, r.an, fold) == 0) { return 0 - 1; }
+        let is i64 as q with mut = p + r.an;
+        if ((r.flags & F_FLANK) != 0 && (q >= sc.n || _blank(_byte(sc, q)) == 1)) { return 0 - 1; }
+        let is *u8 as b = _at(r.b);
+        let is i64 as found with mut = 0 - 1;
+        while (q < sc.n && found < 0) {
+            let is i64 as c = _byte(sc, q);
+            if (r.esc >= 0 && c == r.esc) {
+                q = q + 2;
+            } else if ((r.flags & F_NOBLANK) != 0 && _blank(c) == 1) {
+                return 0 - 1;
+            } else if (_is_at(sc, q, b, r.bn, fold) == 1 && r.bn > 0 &&
+                       ((r.flags & F_FLANK) == 0 || (q > p + r.an && _blank(_byte(sc, q - 1)) == 0))) {
+                found = q;
+            } else {
+                q = q + 1;
+            }
+        }
+        let is i64 as e with mut = sc.n;
+        if (found >= 0) {
+            e = found + r.bn;
+        } else if ((r.flags & F_OPEN) == 0) {
+            return 0 - 1;
+        }
+        if (e > sc.n) { e = sc.n; }
+        _emit(sc, p, e, r.cls);
+        _act(sc, r);
+        return e - p;
+    }
+    if (k == R_KEY) {
+        let is i64 as e = _key(sc, r, p);
+        if (e == p) { return 0 - 1; }
+        // A listed word keeps its class: make's .PHONY is not a target.
+        let is i64 as kc with mut = r.cls;
+        if ((r.flags & F_QUOTED) == 0) {
+            let is i64 as lc = word_class(sc.wl, cast(*u8, cast(i64, sc.text) + p), e - p);
+            if (lc >= 0) { kc = lc; }
+        }
+        _emit(sc, p, e, kc);
+        _act(sc, r);
+        return e - p;
+    }
+    if (k == R_HEREDOC) {
+        if (_is_at(sc, p, "<<", 2, 0) == 0 || _byte(sc, p + 2) == 60) { return 0 - 1; }
+        let is i64 as q with mut = p + 2;
+        let is i64 as dash with mut = 0;
+        if (_byte(sc, q) == 45) {
+            dash = 1;
+            q = q + 1;
+        }
+        while (q < sc.n && _blank(_byte(sc, q)) == 1) { q = q + 1; }
+        let is i64 as quote with mut = 0 - 1;
+        if (_byte(sc, q) == 39 || _byte(sc, q) == 34) {
+            quote = _byte(sc, q);
+            q = q + 1;
+        }
+        let is i64 as ws = q;
+        while (q < sc.n && (_alnum(_byte(sc, q)) == 1 || _byte(sc, q) == 45 || _byte(sc, q) == 46)) { q = q + 1; }
+        if (q == ws) { return 0 - 1; }
+        let is i64 as h = _word_hash(cast(*u8, cast(i64, sc.text) + ws), q - ws);
+        if (quote >= 0) {
+            if (_byte(sc, q) != quote) { return 0 - 1; }
+            q = q + 1;
+        }
+        // Its body starts on the next line; the rest of this one is as it was.
+        _emit(sc, p, q, r.cls);
+        sc.pend = r.target;
+        sc.pend_aux = h + dash;
+        return q - p;
+    }
+    if (k == R_HEREDOC_END) {
+        if (p != 0) { return 0 - 1; }
+        let is i64 as aux = _aux(sc);
+        let is i64 as q with mut = 0;
+        if ((aux & 1) == 1) {
+            while (q < sc.n && _byte(sc, q) == 9) { q = q + 1; }
+        }
+        if (_word_hash(cast(*u8, cast(i64, sc.text) + q), sc.n - q) != aux - (aux & 1)) { return 0 - 1; }
+        _emit(sc, 0, sc.n, r.cls);
+        _pop(sc);
+        if (sc.n == 0) { return 0; }
+        return sc.n;
+    }
+    if (k == R_FENCE) {
+        let is i64 as q with mut = 0;
+        while (q < sc.n && q < 3 && _byte(sc, q) == 32) { q = q + 1; }
+        if (q != p) { return 0 - 1; }
+        let is i64 as ch = _byte(sc, q);
+        if (ch != 96 && ch != 126) { return 0 - 1; }
+        let is i64 as e with mut = q;
+        while (e < sc.n && _byte(sc, e) == ch) { e = e + 1; }
+        if (e - q < 3) { return 0 - 1; }
+        let is i64 as count with mut = e - q;
+        if (count > 255) { count = 255; }
+        // The info: its first word names the language, a backtick fence's has
+        // no backtick in it.
+        let is i64 as i with mut = e;
+        while (i < sc.n && _blank(_byte(sc, i)) == 1) { i = i + 1; }
+        let is i64 as ws = i;
+        while (i < sc.n && _blank(_byte(sc, i)) == 0 && _byte(sc, i) != 123) {
+            if (ch == 96 && _byte(sc, i) == 96) { return 0 - 1; }
+            i = i + 1;
+        }
+        _emit(sc, p, sc.n, r.cls);
+        _push(sc, r.target, ch * 256 + count);
+        if (i > ws && _finder != 0) {
+            let is i64 as other = call(cast(fn(*u8, i64) as i64, _finder), cast(*u8, cast(i64, sc.text) + ws), i - ws);
+            if (other > 0) { _push(sc, _lang(other).root, 0); }
+        }
+        if (sc.n == p) { return 0; }
+        return sc.n - p;
+    }
+    if (k == R_FENCE_END) {
+        if (p != 0) { return 0 - 1; }
+        // The fence it closes: the nearest one on the stack, of this rule's
+        // state.
+        let is i64 as lvl with mut = sc.k.depth - 1;
+        let is i64 as aux with mut = 0;
+        while (lvl >= 0 && sc.k.st[lvl] != r.owner) { lvl = lvl - 1; }
+        if (lvl < 0) { return 0 - 1; }
+        aux = sc.k.aux[lvl];
+        let is i64 as ch = aux / 256;
+        let is i64 as count = aux % 256;
+        let is i64 as q with mut = 0;
+        while (q < sc.n && q < 3 && _byte(sc, q) == 32) { q = q + 1; }
+        let is i64 as e with mut = q;
+        while (e < sc.n && _byte(sc, e) == ch) { e = e + 1; }
+        if (e - q < count) { return 0 - 1; }
+        while (e < sc.n && _blank(_byte(sc, e)) == 1) { e = e + 1; }
+        if (e != sc.n) { return 0 - 1; }
+        _emit(sc, 0, sc.n, r.cls);
+        sc.k.depth = lvl;
+        if (sc.n == 0) { return 0; }
+        return sc.n;
+    }
+    if (k == R_LINK) {
+        let is i64 as q with mut = p;
+        if (_byte(sc, q) == 33) { q = q + 1; }
+        if (_byte(sc, q) != 91) { return 0 - 1; }
+        let is i64 as depth with mut = 0;
+        while (q < sc.n) {
+            let is i64 as c = _byte(sc, q);
+            if (c == 92) { q = q + 1; }
+            else if (c == 91) { depth = depth + 1; }
+            else if (c == 93) {
+                depth = depth - 1;
+                if (depth == 0) { break; }
+            }
+            q = q + 1;
+        }
+        if (q >= sc.n) { return 0 - 1; }
+        let is i64 as te = q + 1;
+        let is i64 as open = _byte(sc, te);
+        let is i64 as close with mut = 41;
+        if (open == 91) { close = 93; } else if (open != 40) { return 0 - 1; }
+        let is i64 as u with mut = te + 1;
+        while (u < sc.n && _byte(sc, u) != close) { u = u + 1; }
+        if (u >= sc.n) { return 0 - 1; }
+        _emit(sc, p, te, r.cls);
+        _emit(sc, te, u + 1, style.SYN_META);
+        _act(sc, r);
+        return u + 1 - p;
+    }
+    return 0 - 1;
+}
+
+// State s's rules at p, as they come — those it includes where they are
+// included, guards only when guards is 1: the bytes the first that matches
+// takes, or -1. depth keeps an include of itself from going on for ever.
+fn _rules_at(sc as *Scan, s as i64, p as i64, guards as i32, depth as i64) as i64 {
+    if (depth > 8) { return 0 - 1; }
+    let is i64 as x with mut = _state(s).first;
+    while (x >= 0) {
+        let is *Rule as r = _rule(x);
+        if (r.kind == R_INCLUDE) {
+            if (guards == 0) {
+                let is i64 as got = _rules_at(sc, r.target, p, 0, depth + 1);
+                if (got >= 0) { return got; }
+            }
+        } else if (guards == 0 || (r.flags & F_GUARD) != 0) {
+            let is i64 as before = sc.k.depth;
+            let is i64 as top_before = _top(sc);
+            let is i64 as got = _try(sc, r, p);
+            // A match of nothing that leaves the stack as it was would loop.
+            if (got > 0 || (got == 0 && (sc.k.depth != before || _top(sc) != top_before))) { return got; }
+        }
+        x = _rule(x).next;
+    }
+    return 0 - 1;
+}
+
+// The guards of the states under the top, from the bottom: a match pops what
+// is above its state first.
+fn _guards_at(sc as *Scan, p as i64) as i64 {
+    let is i64 as lvl with mut = 0;
+    while (lvl + 1 < sc.k.depth) {
+        let is i64 as s = sc.k.st[lvl];
+        if (_state(s).guards > 0) {
+            let is i64 as x with mut = _state(s).first;
+            while (x >= 0) {
+                let is *Rule as r = _rule(x);
+                if ((r.flags & F_GUARD) != 0) {
+                    let is i64 as keep = sc.k.depth;
+                    // A guard ends what is above its state, unless it keeps it.
+                    if ((r.flags & F_KEEP) == 0) { sc.k.depth = lvl + 1; }
+                    let is i64 as got = _try(sc, r, p);
+                    if (got > 0 || (got == 0 && sc.k.depth != keep)) { return got; }
+                    sc.k.depth = keep;
+                }
+                x = r.next;
+            }
+        }
+        lvl = lvl + 1;
+    }
+    return 0 - 1;
+}
+
+// The line text, n bytes without its line feed, scanned in language l from
+// stack state: its spans (classes as styles) into spans, cap of them; how many.
+// *end is the stack it ends in.
+fn scan(l as i64, text as *u8, n as i64, state as i64, spans as *model.Span, cap as i64, end as *i64) as i64 {
+    *end = 0;
+    if (_ready == 0 || l <= 0 || l > _nlangs) { return 0; }
+    let is Scan as sc;
+    sc.text = text;
+    sc.n = n;
+    sc.lang = l;
+    sc.wl = l;
+    sc.spans = spans;
+    sc.cap = cap;
+    sc.count = 0;
+    sc.pend = 0 - 1;
+    sc.pend_aux = 0;
+    sc.lead = 0;
+    while (sc.lead < n && _blank(cast(i64, text[sc.lead])) == 1) { sc.lead = sc.lead + 1; }
+    if (state > 0 && state < _nstacks) {
+        sc.k = _stacks[state];
+    } else {
+        sc.k.depth = 0;
+    }
+    let is i64 as p with mut = 0;
+    let is i64 as spins with mut = 0;
+    while (p < n || (p == n && spins == 0)) {
+        let is i64 as got with mut = _guards_at(&sc, p);
+        if (got < 0) { got = _rules_at(&sc, _top(&sc), p, 0, 0); }
+        if (got > 0) {
+            p = p + got;
+            spins = 0;
+        } else if (got == 0) {
+            // A state changed and nothing taken: at most a few times in a row.
+            spins = spins + 1;
+            if (spins > MAX_DEPTH) {
+                if (p >= n) { break; }
+                let is i64 as k = _char_len(&sc, p);
+                _emit(&sc, p, p + k, _state(_top(&sc)).cls);
+                p = p + k;
+                spins = 0;
+            }
+        } else {
+            if (p >= n) { break; }
+            sc.wl = _state(_top(&sc)).lang;
+            // Nothing here: a word whole, so nothing matches in its middle, or
+            // one character, in the state's class.
+            let is i64 as e with mut = _word_end(&sc, p);
+            if (e == p) { e = p + _char_len(&sc, p); }
+            _emit(&sc, p, e, _state(_top(&sc)).cls);
+            p = e;
+            spins = 0;
+        }
+    }
+    // The line's end closes what cannot go on past it.
+    let is i32 as cont = cast(i32, n > 0 && text[n - 1] == cast(u8, 92));
+    while (sc.k.depth > 0) {
+        let is *State as top = _state(sc.k.st[sc.k.depth - 1]);
+        if ((top.flags & S_EOL_POP) == 0) { break; }
+        if ((top.flags & S_CONTINUE) != 0 && cont == 1) { break; }
+        sc.k.depth = sc.k.depth - 1;
+    }
+    if (sc.pend >= 0) { _push(&sc, sc.pend, sc.pend_aux); }
+    *end = _intern(&sc.k);
+    return sc.count;
+}
+
+// --- What a language is called and where it is found ---
+
+fn count() as i64 { return _nlangs; }
+fn name(l as i64) as *u8 { if (l <= 0 || l > _nlangs) { return _at(0); } return _at(_lang(l).name); }
+fn name_length(l as i64) as i64 { if (l <= 0 || l > _nlangs) { return 0; } return _lang(l).nn; }
+fn aliases(l as i64) as *u8 { return _at(_lang(l).aliases); }
+fn aliases_length(l as i64) as i64 { return _lang(l).nal; }
+fn files(l as i64) as *u8 { return _at(_lang(l).files); }
+fn files_length(l as i64) as i64 { return _lang(l).nfi; }
+fn bangs(l as i64) as *u8 { return _at(_lang(l).bangs); }
+fn bangs_length(l as i64) as i64 { return _lang(l).nba; }
+fn rejects(l as i64, c as i64) as i32 {
+    let is *u8 as s = _at(_lang(l).reject);
+    let is i64 as i with mut = 0;
+    while (i < _lang(l).nre) {
+        if (cast(i64, s[i]) == c) { return 1; }
+        i = i + 1;
+    }
+    return 0;
+}
+
+// How much of the tables the languages took: for the tests' sake.
+fn rules_used() as i64 { return _nrules; }
+fn states_used() as i64 { return _nstates; }
+fn words_used() as i64 { return _nwords; }
+fn pool_used() as i64 { return _npool; }
