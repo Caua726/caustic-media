@@ -797,6 +797,19 @@ a widget on a layer put against a rectangle of the window: a menu, a list droppi
 - `clear(t as *tree.Tree) as i32` — Whether, in a window of its own, it can draw round itself what shows what is behind it — a shadow, rounded corners — as the host says before it opens.
 - `set_input(t as *tree.Tree, w as i64, r as math.rect.Rect) as void` — Where it takes the pointer, window coordinates — its frame, not the shadow round it — told its window when it has one.
 
+## `ui/syntax.cst`
+
+source text in colour: which language a file is written in, and a text view that colours it as it is written.
+
+- `count() as i64` — How many languages there are: 1 to count() are theirs.
+- `name(l as i64) as *u8` — Language l's name as a person reads it ("Caustic", "CausticOS shell"), and its length; "" for 0 and what is not one.
+- `name_length(l as i64) as i64`
+- `find(s as *u8, n as i64) as i64` — The language named s, n bytes — its name or one of its aliases ("c", "python", "sh", "md"), in any case; 0 for none.
+- `detect(path as *u8, pn as i64, head as *u8, hn as i64) as i64` — The language a file is written in: from its path (pn bytes; absolute or not, its name what follows the last '/') and the first hn bytes of its text, head — a "#!" line names an interpreter, and a language may refuse...
+- `styles(out as *textview.TextStyle) as void` — The style of each class of source text, style.SYN_COUNT of them, into out: its colour the theme's, by role (textview.ROLE_SYNTAX + the class).
+- `highlight(user as *u8, text as *u8, n as i64, state as i64, spans as *model.Span, cap as i64, end as *i64) as i64` — A textview.HighlightFn: user is the language, cast to a pointer.
+- `attach(t as *tree.Tree, w as i64, l as i64) as i32` — Text view w coloured in language l from now on; 0 for none, the text as it is.
+
 ## `ui/system.cst`
 
 the desktop's settings, as the toolkit uses them.
@@ -896,6 +909,7 @@ the text an entry or a text view edits.
 - `can_redo(b as *Buf) as i32`
 - `caret(b as *Buf) as i64` — Where the caret goes, after the last undo or redo.
 - `break_group(b as *Buf) as void` — The next edit a step of its own: the caret moved, the selection changed.
+- `state(b as *Buf) as i64` — Where undoing has the text: a number that is the same whenever the text is as it was at that step — undone to it, or redone back — and new after any edit, joined to a step or not.
 - `type_in(b as *Buf, at as i64, s as *u8, n as i64) as i32` — Typed: s, n bytes, in at at — joining the typing before it when it goes on from where that ended and does not start a word.
 - `erase(b as *Buf, at as i64, n as i64) as i32` — Erased: n bytes from at — by Backspace when the caret was after them, by Delete when it was at at — joining a run of the same: backspaces each just before the last, deletes each where the last was.
 - `erase_ahead(b as *Buf, at as i64, n as i64) as i32` — Erased by Delete, known to be: n bytes from at, the caret at at — joining only deletes forward at the same place, so a backspace before it stays a step of its own and undoing it puts the caret back at at.
@@ -1843,6 +1857,11 @@ text of many lines.
 - `length(t as *tree.Tree, w as i64) as i64`
 - `paragraphs(t as *tree.Tree, w as i64) as i64`
 - `paragraph_of(t as *tree.Tree, w as i64, at as i64) as i64` — The paragraph offset at is in.
+- `paragraph_start(t as *tree.Tree, w as i64, i as i64) as i64` — Where paragraph i starts, and where it ends — its line feed left out; the text's end for one past the last.
+- `paragraph_end(t as *tree.Tree, w as i64, i as i64) as i64`
+- `column(t as *tree.Tree, w as i64, at as i64) as i64` — The characters between offset at and the start of its paragraph: its column, counted from 0 — found within the paragraph, not from the text's start.
+- `edit_state(t as *tree.Tree, w as i64) as i64` — Where undoing has its text (textbuf.state): the same number whenever the text is as it was then — an editor's saved text, undone back to — and a new one after any edit.
+- `replace(t as *tree.Tree, w as i64, at as i64, n as i64, s as *u8, m as i64) as i32` — n bytes at at made s, m bytes, as a person's change — a step to undo, as a paste is — line ends made line feeds, nothing that is not UTF-8 let in; the caret after what went in, nothing selected.
 - `caret(t as *tree.Tree, w as i64) as i64`
 - `selection(t as *tree.Tree, w as i64, a as *i64, b as *i64) as i32`
 - `laid(t as *tree.Tree, w as i64) as i64` — How many paragraphs are kept laid out now.
@@ -1921,3 +1940,85 @@ a tree model's rows, branches opened and closed.
 - `set_indent(t as *tree.Tree, w as i64, px as f64) as void`
 - `row_label(t as *tree.Tree, row as i64) as i64` — A row widget's name label and its expander.
 - `row_expander(t as *tree.Tree, row as i64) as i64`
+
+## `ui/syntax/code.cst`
+
+the programming languages: Caustic and its Causticfile, C, Python, JavaScript, assembly.
+
+- `caustic() as i64`
+- `causticfile() as i64` — The build's file: caustic-mk's words, Caustic's comments and strings.
+- `c() as i64`
+- `python() as i64`
+- `javascript() as i64`
+- `assembly() as i64` — x86-64 and AArch64, as caustic-as, GAS and NASM write them: a line's first word its instruction, then operands — registers, sizes, numbers.
+
+## `ui/syntax/config.cst`
+
+what configures: settings as key and value, the CausticOS image profiles, its drivers' specifications.
+
+- `settings() as i64` — A setting a line: "key = value", "key: value" or "key value", '#' or ';' comments, [sections].
+- `profile() as i64` — A root image's profile (scripts/mkroot.py): a directive a line — opt before one makes it optional — and its words: host paths, the paths on the image, sizes, --only and its patterns.
+- `cdvrspec() as i64` — A driver's specification (kernel/drivers/*.cdvrspec): its blocks, their keys and values, the functions it binds.
+
+## `ui/syntax/engine.cst`
+
+source text sorted into classes, a line at a time.
+
+- `ready() as i32` — The tables mapped, once.
+- `state(l as i64, cls as i64, flags as i64) as i64` — A state of language l: what no rule takes in it is cls (PLAIN for none).
+- `lang(name as *u8, aliases as *u8, files as *u8, bangs as *u8) as i64` — A language: its name as a person reads it, the names find() takes for it, the paths it is (patterns, space-separated: "*.c *.h", "Makefile", "/etc/profile"; a pattern with a '/' is the whole path's), the interpreters ...
+- `root(l as i64) as i64` — Language l's first state: where its text starts, what nothing open is.
+- `set_words(l as i64, start as *u8, part as *u8) as void` — What a word of l starts with and goes on with: sets of characters, "a-z" for a range.
+- `set_fold(l as i64, on as i64) as void` — l's words found whatever their case: HTML's tags, CSS's properties.
+- `set_reject(l as i64, chars as *u8) as void` — Bytes l's text never starts with (its first not a blank): a ".cst" that starts with '#' is a configuration, not Caustic.
+- `word_class(l as i64, s as *u8, n as i64) as i64` — The class of word s, n bytes, in l's list; PLAIN when it is not there.
+- `words(l as i64, cls as i64, list as *u8) as void` — Words of l in class cls: list, space-separated.
+- `rule(s as i64, kind as i64, flags as i64, a as *u8, b as *u8, cls as i64, act as i64, target as i64) as i64` — A rule at the end of state s's: its number, or -1 for no room.
+- `lit(s as i64, a as *u8, cls as i64, flags as i64) as i64` — The forms rules mostly take.
+- `push(s as i64, a as *u8, cls as i64, target as i64, flags as i64) as i64`
+- `pop(s as i64, a as *u8, cls as i64, flags as i64) as i64`
+- `line(s as i64, a as *u8, cls as i64, flags as i64) as i64`
+- `word(s as i64, cls as i64, flags as i64) as i64`
+- `number(s as i64, flags as i64) as i64`
+- `chars(s as i64, set as *u8, cls as i64) as i64`
+- `escape(s as i64, a as *u8, cls as i64) as i64`
+- `prefix(s as i64, a as *u8, set as *u8, cls as i64, flags as i64) as i64`
+- `include(s as i64, from as i64) as i64`
+- `until(s as i64, a as *u8, b as *u8, esc as i64, cls as i64, flags as i64) as i64` — a to b on one line, in cls; esc, when not -1, keeps the byte after it in.
+- `key(s as i64, seps as *u8, after as *u8, cls as i64, flags as i64) as i64` — A key: a word followed by one of the separators seps lists (space-separated), and by none of the characters in after.
+- `quoted(s as i64, quote as *u8, esc_lead as *u8, cls as i64, sflags as i64) as i64` — A quoted stretch that is its own state: quote opens it in cls, the same closes it, esc_lead (a backslash, or "" for none) its escapes, in ESCAPE.
+- `stacks() as i64` — How many stacks have been met: what the states of every text seen cost.
+- `set_finder(f as i64) as void` — What finds the language a Markdown fence's info names: f(name, n) gives its number, 0 for none — ui/syntax.cst's find, which sets it.
+- `scan(l as i64, text as *u8, n as i64, state as i64, spans as *model.Span, cap as i64, end as *i64) as i64` — The line text, n bytes without its line feed, scanned in language l from stack state: its spans (classes as styles) into spans, cap of them; how many.
+- `count() as i64`
+- `name(l as i64) as *u8`
+- `name_length(l as i64) as i64`
+- `aliases(l as i64) as *u8`
+- `aliases_length(l as i64) as i64`
+- `files(l as i64) as *u8`
+- `files_length(l as i64) as i64`
+- `bangs(l as i64) as *u8`
+- `bangs_length(l as i64) as i64`
+- `rejects(l as i64, c as i64) as i32`
+- `rules_used() as i64` — How much of the tables the languages took: for the tests' sake.
+- `states_used() as i64`
+- `words_used() as i64`
+- `pool_used() as i64`
+
+## `ui/syntax/markup.cst`
+
+what is written to be read or shown: Markdown, HTML (with its scripts and styles), CSS, JSON, a diff.
+
+- `markdown() as i64`
+- `css() as i64`
+- `html(js as i64, css_lang as i64) as i64`
+- `json() as i64`
+- `diff() as i64` — A unified diff, or a context one: its files, its hunks, what went and came.
+
+## `ui/syntax/shell.cst`
+
+what is written to be run: the POSIX shells, the CausticOS shell, makefiles.
+
+- `sh() as i64`
+- `cosh() as i64` — The CausticOS shell's own: if, while, for, switch and function as blocks of begin ...
+- `make(sh_lang as i64) as i64` — make's: rules and their targets, variables and how they are set, $(...) with its functions, recipes — a tab first — in the shell's colours.

@@ -24,7 +24,8 @@ A program reaches all of it through the hub, `use "ui/ui.cst" as ui;`:
 EOF
 
 for f in ui/ui.cst $(ls ui/*.cst | grep -v -e '_test\.cst$' -e '^ui/ui\.cst$' | sort) \
-         $(ls ui/widgets/*.cst | grep -v '_test\.cst$' | sort); do
+         $(ls ui/widgets/*.cst | grep -v '_test\.cst$' | sort) \
+         $(ls ui/syntax/*.cst | grep -v '_test\.cst$' | sort); do
     awk -v file="$f" '
     function flush_sentence(s,    i, out) {
         gsub(/[ \t]+/, " ", s)
