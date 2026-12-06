@@ -1,0 +1,160 @@
+// window/causticos/look_test.cst — the system's look as the desktop's
+// settings on CausticOS, and CausticOS's own icons by name. Run inside
+// CausticOS (tools/causticos/run.sh), on a root that ships /etc/look and
+// /icons.
+//
+// The parser on text of its own; read_settings on the system's files, dark
+// as /etc/look ships it; /var/look written light, then with an accent of its
+// own — each a SETTINGS in the next pump, and the loop's wait woken for it —
+// and the settings read then saying so; the toolkit's theme turned with them.
+// Then icons: a freedesktop name pictured by a family, a family's and an
+// application's own name, one there is nothing for, each decoded.
+
+use "std/io.cst" as io;
+use "std/os.cst" as os;
+use "../event.cst" as event;
+use "../settings.cst" as settings;
+use "../device.cst" as device;
+use "../wait.cst" as wait;
+use "../../ui/system.cst" as system;
+use "../../ui/style.cst" as style;
+use "../../ui/icon_theme.cst" as icon_theme;
+use "../../image/image.cst" as image;
+use "../../sys/file.cst" as sfile;
+use "backend.cst" as cos;
+use "look.cst" as look;
+
+let is i32 as fails with mut = 0;
+fn check(name as *u8, ok as i32) as void {
+    if (ok == 0) { io.printf("FAIL: %s\n", name); fails = fails + 1; }
+}
+
+fn near(a as f64, b as f64) as i32 { return cast(i32, a - b < 0.002 && b - a < 0.002); }
+
+// The accent is c, 0xRRGGBB.
+fn accent(s as *settings.Settings, c as i64) as i32 {
+    return near(s.accent_r, cast(f64, (c >> 16) & 255) / 255.0) & near(s.accent_g, cast(f64, (c >> 8) & 255) / 255.0)
+         & near(s.accent_b, cast(f64, c & 255) / 255.0);
+}
+
+fn put(path as *u8, text as *u8) as i32 {
+    let is i64 as n with mut = 0;
+    while (text[n] != 0) { n = n + 1; }
+    let is i64 as fd = os.caustic.open_write(path);
+    if (fd < 0) { return 0; }
+    let is i64 as w = os.caustic.write(fd, text, n);
+    os.caustic.close(fd);
+    return cast(i32, w == n);
+}
+
+// Pumped until a SETTINGS comes, for up to a second: how many came.
+fn settings_events(w as *cos.Window) as i32 {
+    let is i32 as got with mut = 0;
+    let is i64 as until = os.caustic.time_ns() + 1000000000;
+    while (got == 0 && os.caustic.time_ns() < until) {
+        cos.pump(w);
+        let is event.Event as e;
+        while (cos.poll_event(w, &e) == 1) {
+            if (e.kind == event.SETTINGS) { got = got + 1; }
+        }
+        if (got == 0) { os.caustic.sleep_ns(10000000); }
+    }
+    return got;
+}
+
+fn parser() as void {
+    let is look.Look as l with mut = look.defaults();
+    let is *u8 as t = "# a comment\n  mode light   # and one after\ndark.accent 102030\nlight.accent A0b0C0\nlight.text 000000\nbogus line\nlight.accent 12345\n";
+    let is i64 as n with mut = 0;
+    while (t[n] != 0) { n = n + 1; }
+    look.parse(&l, t, n);
+    check("parse: mode light", l.mode == look.LIGHT);
+    check("parse: dark accent", l.accent[look.DARK] == 0x102030);
+    check("parse: light accent, either case, a short one passed over", l.accent[look.LIGHT] == 0xA0B0C0);
+    look.parse(&l, "mode dark", 9);
+    check("parse: a last line with no newline", l.mode == look.DARK);
+    look.parse(&l, "mode #light\n", 12);
+    check("parse: a comment is no value", l.mode == look.DARK);
+    let is settings.Settings as s with mut = settings.defaults();
+    check("read: neither file, nothing", look.read("/nowhere/a", "/nowhere/b", &s) == 0 && s.known == 0);
+}
+
+fn main() as i32 {
+    parser();
+
+    let is [2]i64 as ch;
+    if (os.caustic.channel_create(&ch[0]) != 0) { io.printf("FAIL: channel\n"); return 1; }
+    let is device.Window as dw;
+    dw.backend = device.CAUSTICOS;
+    dw.ok = 1;
+    dw.cos_win.n = cos._native();
+    dw.cos_win.n.chan = ch[0];
+    dw.cos_win.n.alive = 1;
+    let is *cos.Window as w = &dw.cos_win;
+
+    // The test's root has no /var (the desktop's has, for /var/wm).
+    sfile.make_dir("/var", 0);
+    os.caustic.unlink(look.VAR);
+    check("no settings descriptor before reading", device.settings_fd(&dw, 0) < 0);
+    let is settings.Settings as s with mut = settings.defaults();
+    check("read: /etc/look alone", device.read_settings(&dw, &s) == 1);
+    check("shipped dark, its accent", (s.known & settings.K_DARK) != 0 && (s.known & settings.K_ACCENT) != 0 &&
+          s.dark == 1 && accent(&s, 0xF0B46E) == 1);
+    check("both files watched", device.settings_fd(&dw, 0) >= 0 && device.settings_fd(&dw, 1) >= 0 &&
+          device.settings_fd(&dw, 2) < 0);
+    check("nothing changed yet", settings_events(w) == 0);
+
+    // The toolkit's preferences from them, as ui/host hands them on.
+    let is style.Prefs as pr with mut = system.prefs(&s);
+    check("prefs: dark with the accent", pr.dark == 1 && pr.has_accent == 1);
+
+    // `look light`, as lib/look writes it.
+    let is wait.Wait as wt = wait.open();
+    check("wait open", wait.is_open(&wt));
+    check("written light", put(look.VAR, "mode light\n"));
+    check("the wait woken for it", (wait.wait(&wt, &dw, 1000) & wait.WINDOW) != 0);
+    check("SETTINGS once", settings_events(w) == 1);
+    check("and no more", settings_events(w) == 0);
+    check("read: both", device.read_settings(&dw, &s) == 2);
+    check("light now, its accent", s.dark == 0 && accent(&s, 0x9A5A1C) == 1);
+    pr = system.prefs(&s);
+    check("prefs: light", pr.dark == 0 && pr.has_accent == 1);
+
+    check("an accent of the user's", put(look.VAR, "mode light\nlight.accent 336699\n"));
+    check("SETTINGS for it", settings_events(w) == 1);
+    device.read_settings(&dw, &s);
+    check("its accent", s.dark == 0 && accent(&s, 0x336699) == 1);
+
+    check("back to dark", put(look.VAR, "mode dark\n"));
+    check("SETTINGS for that", settings_events(w) == 1);
+    device.read_settings(&dw, &s);
+    check("dark again", s.dark == 1 && accent(&s, 0xF0B46E) == 1);
+    os.caustic.unlink(look.VAR);
+    check("SETTINGS when it goes", settings_events(w) == 1);
+    wait.close(&wt);
+
+    // --- Icons ---
+    let is [256]u8 as path;
+    let is *u8 as out = cast(*u8, &path[0]);
+    check("folder: the folder family", icon_theme.find("/nowhere", "hicolor", "folder", 32, 1, out, 256) == 23 &&
+          look._is(out, 0, 23, "/icons/kind/folder.csif") == 1);
+    check("inode-directory: the folder family", icon_theme.system("/icons", "inode-directory", out, 256) == 23 &&
+          look._is(out, 0, 23, "/icons/kind/folder.csif") == 1);
+    check("text-x-generic", icon_theme.system("/icons", "text-x-generic", out, 256) == 21 &&
+          look._is(out, 0, 21, "/icons/kind/text.csif") == 1);
+    check("application-x-executable: terminal", icon_theme.system("/icons", "application-x-executable", out, 256) == 25 &&
+          look._is(out, 0, 25, "/icons/kind/terminal.csif") == 1);
+    check("a family by its name", icon_theme.system("/icons", "trash", out, 256) == 22 &&
+          look._is(out, 0, 22, "/icons/kind/trash.csif") == 1);
+    check("an application by its name", icon_theme.system("/icons", "aplay", out, 256) == 17 &&
+          look._is(out, 0, 17, "/icons/aplay.csif") == 1);
+    check("nothing for document-save", icon_theme.find("/nowhere", "hicolor", "document-save", 32, 1, out, 256) == 0);
+    check("a path is no name", icon_theme.system("/icons", "kind/folder", out, 256) == 0);
+    check("no room: none", icon_theme.system("/icons", "folder", out, 23) == 0);
+    icon_theme.system("/icons", "image-x-generic", out, 256);
+    let is image.buffer.Image as im = icon_theme.load(out);
+    check("a family's CSIF decoded", im.width == 56 && im.height == 56);
+
+    if (fails == 0) { io.printf("causticos look: all checks passed\n"); return 0; }
+    return 1;
+}

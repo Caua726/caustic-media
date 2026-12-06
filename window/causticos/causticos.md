@@ -9,6 +9,7 @@ it; `backend.cst` is the window.
 causticos/
   proto.cst     the messages, packing, a reader that assembles them
   backend.cst   the window: surface, frames, input, popups, clipboard, drag and drop
+  look.cst      the system's colours as the desktop's settings
 ```
 
 ## The surface
@@ -71,6 +72,31 @@ start and kept until then.
 `.cse` is run, a folder opens in `files`, a picture in `imgview`, a WAV in
 `aplay`, anything else in `vic`. A web link has nothing to open it.
 
+## The desktop's settings
+
+The system's colours are in `/etc/look`, which it ships, and `/var/look`,
+the user's, over it key by key (`look dark`, `look light` write it).
+`look.cst` reads of them what the toolkit's settings have a word for: the
+mode, dark or light, and the accent of the palette in use; the rest of the
+palettes are the system's own drawing. Once `read_settings` has read them,
+both files are watched (`SYS_WATCH`): a change is `SETTINGS` in the next
+window pumped that is not a popup, and `window/wait.cst` sleeps on the
+watches beside the channel, so a program asleep wakes for it. ui/'s host
+reads the settings again then, as on X11, and the theme turns.
+
+## Icons
+
+`ui/icon_theme.cst` finds, where no freedesktop theme has a name, the
+system's own CSIF icons under `/icons`: a freedesktop name one of the
+families pictures (`folder`, `inode-directory`, `image-x-generic`,
+`text-x-generic`, `text-x-script`, `audio-x-generic`,
+`application-x-executable`, `utilities-terminal`,
+`application-octet-stream`, `unknown`, `user-trash`, `edit-copy`,
+`edit-cut`, `edit-find`, `system-search`, `accessories-text-editor`,
+`system-shutdown`, `network-wired`, `network-workgroup`, `input-keyboard`,
+`utilities-system-monitor`, `media-record`) from `/icons/kind`, else a
+family or an application by its own name. They are one size, 56 pixels.
+
 ## What it does not have
 
 No primary selection, and the clipboard is text: the window manager keeps
@@ -89,5 +115,5 @@ root lives in memory and is made again at every boot.
 
 `tools/causticos/run.sh` builds tests for `caustic-x86_64`, puts them on a
 root image beside the repository's `testdata/` and runs them in one headless
-boot of QEMU. `drag_test` and `open_test` play the window manager on a
-channel of their own.
+boot of QEMU. `drag_test`, `open_test` and `look_test` play the window
+manager on a channel of their own.
