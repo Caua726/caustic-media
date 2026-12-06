@@ -112,6 +112,7 @@ the application: its windows, each with its own tree, and what they share.
 - `owner(a as *App, h as i64) as i64` — The window h belongs to, 0 for none.
 - `is_dialog(a as *App, h as i64) as i32`
 - `set_modal(a as *App, h as i64, on as i32) as void` — Modal: while it is shown, the windows it belongs to — its owner, and theirs — wait.
+- `set_held(a as *App, h as i64, on as i32) as void` — Input held back from h, as a modal window would, with none shown: for a program that runs the loop while it is in the middle of something the input must not reach.
 - `is_modal(a as *App, h as i64) as i32`
 - `show(a as *App, h as i64) as void` — Shown or hidden: what the platform's loop opens or puts away.
 - `hide(a as *App, h as i64) as void`
@@ -340,6 +341,7 @@ the application on the screen.
 - `pointer_shape(hs as *Host, h as i64) as i32` — The pointer's shape over h, as last set; 0 before any.
 - `popup_pointer_shape(hs as *Host, h as i64, s as i64) as i32` — The pointer's shape over the popup of h's surface s, as last set; 0 before any, or when s has no popup.
 - `busy(hs as *Host) as i32` — Whether a window has something to paint or show.
+- `step_busy(hs as *Host) as void` — A round for a program in the middle of something long, its windows' input held (app.set_held): what the platform says is read — configure, close kept, the compositor's pings — and what changed is painted, without ...
 - `step(hs as *Host, timeout_ms as i64) as i32` — One round: the windows put up and away as the application's are, every event given to it, what was posted run, the timers, the round's callbacks, what changed painted and shown — then asleep until something is to be...
 - `run(hs as *Host) as void` — Rounds until no window is left on the screen and nothing holds the loop, or quit is asked.
 
@@ -389,7 +391,9 @@ icons by name from the desktop's icon theme.
 
 - `find(bases as *u8, theme as *u8, name as *u8, size as i64, scale as i64, out as *u8, cap as i64) as i64` — Icon name at size by size logical pixels, scale physical pixels to one, from theme — the colon-separated base directories bases looked in, in order (default_bases) — its file's path into out, cap bytes with the NU...
 - `default_bases(home as *u8, hn as i64, data_dirs as *u8, dn as i64, out as *u8, cap as i64) as i64` — The base directories the desktop keeps icons in, colon-separated, into out: home's .icons and .local/share/icons, each of data_dirs (XDG_DATA_DIRS, dn bytes: "" for the usual /usr/local/share:/usr/share) with /icons, ...
-- `load(path as *u8) as image.buffer.Image` — The icon at path, a PNG, decoded: RGBA, its width 0 when it could not be.
+- `load(path as *u8) as image.buffer.Image` — The icon at path, a PNG — or on CausticOS a CSIF — decoded: RGBA, its width 0 when it could not be.
+- `family_of(name as *u8, n as i64) as *u8` — The family of CausticOS's drawings that pictures the freedesktop icon name, n bytes: the kinds its file manager tells apart and a few things its applications are; "" for none.
+- `system(root as *u8, name as *u8, out as *u8, cap as i64) as i64` — Icon name from CausticOS's own under root ("/icons", SYSTEM_ROOT): the family family_of says, else a family of that name (root/kind), else an application's (root).
 
 ## `ui/icons.cst`
 
