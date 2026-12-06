@@ -50,9 +50,15 @@ one asked for — another is refused. Samples are signed 16-bit, interleaved.
 staging is in the mix (the ring's own latency still follows, which is soundd's
 to play), then the stream and its channel are closed.
 
+## Volume
+
+`device.volume` is the stream's gain in soundd's mix (`GAIN`): a multiplier
+in 256ths, 256 unchanged, which soundd keeps within 0..1024. It is a message
+and nothing comes back; a device not open says 0.
+
 ## Testing
 
 `tools/causticos/run.sh` starts soundd as the test image's `/init` does
 (`tools/causticos/runall.cst`) and hands every test its gate. With
 `QEMU_WAV=file` QEMU records what reached the converter: `backend_test`'s two
-tones, 440 and 660 Hz, come out mixed at equal strength.
+tones, 440 and 660 Hz, come out mixed, the 660 at half the 440's strength.
