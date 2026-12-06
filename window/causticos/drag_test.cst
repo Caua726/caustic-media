@@ -1,0 +1,162 @@
+// window/causticos/drag_test.cst — drag and drop on CausticOS, both ways, with
+// the test as the window manager: a window of the backend on one end of a
+// channel of the test's own, the protocol read and written at the other.
+// Run inside CausticOS (tools/causticos/run.sh).
+//
+// Out: an icon and DRAG_START with the formats the offer has; DRAG_SEND
+// answered with the bytes in a segment (paths one a line, the HTML); the
+// press said taken; DRAG_END a DRAG_DONE with the action. In: a PNG and HTML
+// offered, text/html taken by name, each dropped as dropped_data.
+
+use "std/io.cst" as io;
+use "std/os.cst" as os;
+use "../event.cst" as event;
+use "../transfer.cst" as transfer;
+use "../../input/event.cst" as ie;
+use "backend.cst" as cos;
+use "proto.cst" as p;
+
+let is i32 as fails with mut = 0;
+fn check(name as *u8, ok as i32) as void {
+    if (ok == 0) { io.printf("FAIL: %s\n", name); fails = fails + 1; }
+}
+
+let is p.Reader as rd;
+
+// The next message from the window, within a second: its kind, m filled.
+fn take(wm as i64, m as *i64) as i64 {
+    if (p.readable(wm, 1000000000) == 0) { return 0 - 1; }
+    if (p.next(wm, &rd, m) != 1) { return 0 - 1; }
+    return m[0];
+}
+
+let is [4096]u8 as got;
+
+// The segment the window parked on wm, n bytes of it into got.
+fn segment(wm as i64, n as i64) as i32 {
+    let is i64 as seg = os.caustic.fd_recv(wm);
+    if (seg < 0 || n > 4095) { return 0; }
+    let is i64 as r = os.caustic.seg_read(seg, 0, &got[0], n);
+    os.caustic.close(seg);
+    got[n] = cast(u8, 0);
+    return cast(i32, r >= 0);
+}
+
+fn same(a as *u8, b as *u8, n as i64) as i32 {
+    let is i64 as i with mut = 0;
+    while (i < n) {
+        if (a[i] != b[i]) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+// n bytes at data parked on wm in a segment, then the message.
+fn give(wm as i64, kind as i64, a as i64, data as *u8, n as i64, c as i64) as void {
+    let is i64 as seg = os.caustic.seg_create((n + 4095) / 4096, 0);
+    os.caustic.seg_write(seg, 0, data, n);
+    os.caustic.fd_send(wm, seg);
+    os.caustic.close(seg);
+    p.send(wm, kind, a, n, c);
+}
+
+fn main() as i32 {
+    let is [2]i64 as ch;
+    if (os.caustic.channel_create(&ch[0]) != 0) { io.printf("FAIL: channel\n"); return 1; }
+    let is i64 as wm = ch[1];
+    p.reader_init(&rd);
+
+    let is cos.Window as w;
+    w.n = cos._native();
+    w.n.chan = ch[0];
+    w.n.alive = 1;
+
+    // --- Out ---
+    let is transfer.Offer as o;
+    transfer.offer_init(&o);
+    let is *u8 as paths = "/home/a.txt\x00/home/b c.png\x00";
+    check("offer files", transfer.offer_files(&o, paths, 2));
+    check("offer text", transfer.offer_text(&o, "hello", 5));
+    check("offer html", transfer.offer_named(&o, "text/html", 9, "<b>hi</b>", 9));
+
+    check("no drag with no press", cos.drag_begin(&w, &o, transfer.COPY) == 0);
+    w.n.buttons = p.BTN_LEFT;
+    let is [4]u32 as icon;
+    icon[0] = cast(u32, 0xFF112233); icon[1] = cast(u32, 0xFF445566);
+    icon[2] = cast(u32, 0xFF778899); icon[3] = cast(u32, 0xFFAABBCC);
+    check("icon kept", cos.drag_set_image(&w, cast(*u8, &icon[0]), 2, 2, 1, 0));
+    check("icon too big refused", cos.drag_set_image(&w, cast(*u8, &icon[0]), 300, 2, 0, 0) == 0);
+    check("icon kept again", cos.drag_set_image(&w, cast(*u8, &icon[0]), 2, 2, 1, 0));
+    check("drag begun", cos.drag_begin(&w, &o, transfer.COPY | transfer.MOVE));
+    // The caller's offer is its own again at once.
+    transfer.offer_free(&o);
+
+    let is [4]i64 as m;
+    check("DRAG_ICON", take(wm, &m[0]) == p.DRAG_ICON && m[1] == p.wh(2, 2) && m[2] == p.xy(1, 0));
+    check("icon's pixels", segment(wm, 16) == 1 && same(&got[0], cast(*u8, &icon[0]), 16) == 1);
+    check("DRAG_START", take(wm, &m[0]) == p.DRAG_START
+          && m[1] == (p.DND_FILES | p.DND_TEXT | p.DND_HTML) && m[2] == (p.DND_COPY | p.DND_MOVE));
+    let is ie.Event as up;
+    check("press said taken", cos.poll_input(&w, &up) == 1 && up.kind == ie.BUTTON_UP
+          && up.detail == ie.BUTTON_TAKEN && up.button == 1);
+    check("a second drag refused while one goes", cos.drag_begin(&w, &o, transfer.COPY) == 0);
+
+    p.send(wm, p.DRAG_SEND, p.DND_FILES, p.DND_COPY, 0);
+    cos.pump(&w);
+    check("files: DRAG_DATA", take(wm, &m[0]) == p.DRAG_DATA && m[1] == p.DND_FILES && m[2] == 26);
+    check("files: one a line", segment(wm, 26) == 1 && same(&got[0], "/home/a.txt\n/home/b c.png\n", 26) == 1);
+    p.send(wm, p.DRAG_SEND, p.DND_HTML, p.DND_COPY, 0);
+    cos.pump(&w);
+    check("html: DRAG_DATA", take(wm, &m[0]) == p.DRAG_DATA && m[1] == p.DND_HTML && m[2] == 9);
+    check("html: the bytes", segment(wm, 9) == 1 && same(&got[0], "<b>hi</b>", 9) == 1);
+    p.send(wm, p.DRAG_SEND, p.DND_PNG, p.DND_COPY, 0);
+    cos.pump(&w);
+    check("png not offered: no bytes", take(wm, &m[0]) == p.DRAG_DATA && m[1] == p.DND_PNG && m[2] == 0);
+
+    p.send(wm, p.DRAG_END, p.DND_MOVE, 0, 0);
+    cos.pump(&w);
+    let is event.Event as e;
+    check("DRAG_DONE, moved", cos.poll_event(&w, &e) == 1 && e.kind == event.DRAG_DONE && e.action == transfer.MOVE);
+    w.n.buttons = p.BTN_LEFT;
+    transfer.offer_init(&o);
+    transfer.offer_text(&o, "x", 1);
+    check("a drag again once it ended", cos.drag_begin(&w, &o, transfer.COPY));
+    take(wm, &m[0]); take(wm, &m[0]);
+    p.send(wm, p.DRAG_END, 0 - 1, 0, 0);
+    cos.pump(&w);
+    check("refused: DRAG_DONE 0", cos.poll_event(&w, &e) == 1 && e.kind == event.DRAG_DONE && e.action == 0);
+    transfer.offer_free(&o);
+
+    // --- In ---
+    p.send(wm, p.DRAG_ENTER, (p.DND_PNG | p.DND_HTML) | (p.DND_COPY << 16), 5, 6);
+    cos.pump(&w);
+    check("enter: PNG and a named format", cos.poll_event(&w, &e) == 1 && e.kind == event.DND_ENTER
+          && e.drop == (transfer.PNG | transfer.NAMED) && e.action == transfer.COPY);
+    let is *transfer.Names as names = cos.drop_offered_names(&w);
+    check("enter: text/html named", cast(i64, names) != 0 && transfer.names_has(names, "text/html", 9) == 1);
+    check("text not taken: none offered", cos.drop_answer(&w, event.DROP_TEXT, transfer.COPY));
+    check("answer: nothing", take(wm, &m[0]) == p.DRAG_ANSWER && m[1] == 0 && m[2] == 0);
+    check("png taken", cos.drop_answer(&w, transfer.PNG, transfer.COPY));
+    check("answer: PNG", take(wm, &m[0]) == p.DRAG_ANSWER && m[1] == p.DND_PNG && m[2] == p.DND_COPY);
+    give(wm, p.DROP, p.DND_PNG, "\x89PNG", 4, p.DND_COPY);
+    cos.pump(&w);
+    check("drop: PNG", cos.poll_event(&w, &e) == 1 && e.kind == event.DND_DROP && e.drop == transfer.PNG);
+    check("drop: its bytes", cos.dropped_data_length(&w) == 4 && same(cos.dropped_data(&w), "\x89PNG", 4) == 1);
+    check("drop: no name for a PNG", cast(i64, cos.dropped_name(&w)) == 0);
+
+    check("html taken by name", cos.drop_answer_named(&w, "text/html", 9, transfer.COPY));
+    check("answer: HTML", take(wm, &m[0]) == p.DRAG_ANSWER && m[1] == p.DND_HTML);
+    check("another name: nothing", cos.drop_answer_named(&w, "text/rtf", 8, transfer.COPY));
+    check("answer: nothing for it", take(wm, &m[0]) == p.DRAG_ANSWER && m[1] == 0);
+    give(wm, p.DROP, p.DND_HTML, "<i>x</i>", 8, p.DND_COPY);
+    cos.pump(&w);
+    check("drop: NAMED", cos.poll_event(&w, &e) == 1 && e.kind == event.DND_DROP && e.drop == transfer.NAMED);
+    check("drop: the HTML", cos.dropped_data_length(&w) == 8 && same(cos.dropped_data(&w), "<i>x</i>", 8) == 1);
+    let is *u8 as nm = cos.dropped_name(&w);
+    check("drop: named text/html", cast(i64, nm) != 0 && same(nm, "text/html", 10) == 1);
+    cos.clear_drop(&w);
+    check("cleared", cos.dropped_data_length(&w) == 0);
+
+    if (fails == 0) { io.printf("causticos drag: all checks passed\n"); return 0; }
+    return 1;
+}

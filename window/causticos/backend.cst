@@ -149,6 +149,13 @@ struct Native {
     drop         as transfer.Bytes;
     drop_paths   as transfer.Bytes;
     drop_count   as i64;
+    drag_names   as transfer.Names;   // NAMED: text/html, when the drag offers it
+    // A drag out of it: what it offers, kept until it ends, and its icon.
+    dragging     as i32;
+    _pad1        as i32;
+    drag_offer   as transfer.Offer;
+    icon         as transfer.Bytes;   // ARGB rows, icon_w * 4 each; empty for none
+    icon_w as i64; icon_h as i64; icon_hx as i64; icon_hy as i64;
 }
 
 // The program's windows: the first is the one the program was started with.
@@ -416,11 +423,86 @@ fn _drop_paths(n as *Native) as void {
     }
 }
 
+// The protocol's formats as transfer's bits: HTML is a named format there,
+// text/html.
 fn _drop_bits(formats as i64) as i32 {
     let is i32 as out with mut = 0;
     if ((formats & p.DND_FILES) != 0) { out = out | event.DROP_FILES; }
     if ((formats & p.DND_TEXT) != 0) { out = out | event.DROP_TEXT; }
+    if ((formats & p.DND_PNG) != 0) { out = out | transfer.PNG; }
+    if ((formats & p.DND_HTML) != 0) { out = out | transfer.NAMED; }
     return out;
+}
+
+let is *u8 as _HTML with imut = "text/html";
+
+// --- A drag out ---
+
+// The offer's format f (a DND_* bit) as the protocol carries it, into b: 1,
+// or 0 when the offer has none or it could not be made.
+fn _drag_bytes(o as *transfer.Offer, f as i64, b as *transfer.Bytes) as i32 {
+    transfer.bytes_clear(b);
+    if (f == p.DND_FILES) {
+        if ((o.formats & transfer.FILES) == 0) { return 0; }
+        // The paths one a line, where the offer keeps them NUL-ended.
+        if (transfer.bytes_set(b, o.paths.data, o.paths.len) == 0) { return 0; }
+        let is i64 as i with mut = 0;
+        while (i < b.len) {
+            if (b.data[i] == cast(u8, 0)) { b.data[i] = cast(u8, 10); }
+            i = i + 1;
+        }
+        return 1;
+    }
+    if (f == p.DND_TEXT || f == p.DND_PNG) {
+        let is i32 as t with mut = transfer.TEXT;
+        if (f == p.DND_PNG) { t = transfer.PNG; }
+        if ((o.formats & t) == 0) { return 0; }
+        let is *transfer.Bytes as src = transfer.offer_bytes(o, t);
+        return transfer.bytes_set(b, src.data, src.len);
+    }
+    if (f == p.DND_HTML) {
+        let is i64 as k = transfer.offer_find(o, _HTML, 9);
+        if (k < 0 || transfer.offer_fill(o, transfer.NAMED, k) == 0) { return 0; }
+        let is *transfer.Bytes as src = transfer.named_bytes(o, k);
+        return transfer.bytes_set(b, src.data, src.len);
+    }
+    return 0;
+}
+
+// The DND_* formats the offer gives.
+fn _drag_formats(o as *transfer.Offer) as i64 {
+    let is i64 as f with mut = 0;
+    if ((o.formats & transfer.FILES) != 0 && o.count > 0) { f = f | p.DND_FILES; }
+    if ((o.formats & transfer.TEXT) != 0) { f = f | p.DND_TEXT; }
+    if ((o.formats & transfer.PNG) != 0) { f = f | p.DND_PNG; }
+    if (transfer.offer_find(o, _HTML, 9) >= 0) { f = f | p.DND_HTML; }
+    return f;
+}
+
+// n bytes at data in a segment sent on chan, then {kind, a, n, c}: 0, or a
+// negative errno (the message then sent with no bytes, as the protocol asks).
+fn _send_segment(chan as i64, kind as i64, a as i64, data as *u8, n as i64, c as i64) as i64 {
+    if (n <= 0) { return p.send(chan, kind, a, 0, c); }
+    let is i64 as seg = os.caustic.seg_create((n + 4095) / 4096, 0);
+    if (seg < 0) { p.send(chan, kind, a, 0, c); return seg; }
+    let is i64 as w = os.caustic.seg_write(seg, 0, data, n);
+    let is i64 as rc with mut = w;
+    if (w >= 0) { rc = os.caustic.fd_send(chan, seg); }
+    os.caustic.close(seg);
+    if (rc < 0) { p.send(chan, kind, a, 0, c); return rc; }
+    return p.send(chan, kind, a, n, c);
+}
+
+// DRAG_SEND: the format asked for, sent.
+fn _drag_send(n as *Native, f as i64) as void {
+    let is transfer.Bytes as b;
+    transfer.bytes_init(&b);
+    if (n.dragging == 1 && _drag_bytes(&n.drag_offer, f, &b) == 1) {
+        _send_segment(n.chan, p.DRAG_DATA, f, b.data, b.len, 0);
+    } else {
+        p.send(n.chan, p.DRAG_DATA, f, 0, 0);
+    }
+    transfer.bytes_free(&b);
 }
 
 // A program that speaks the window manager's protocol beside the toolkit —
@@ -527,8 +609,20 @@ fn _handle(n as *Native, m as *i64) as void {
         ie.push(n.input, &e, s, len);
         return;
     }
+    if (kind == p.DRAG_SEND) { _drag_send(n, m[1]); return; }
+    if (kind == p.DRAG_END) {
+        n.dragging = 0;
+        transfer.offer_free(&n.drag_offer);
+        let is i64 as done with mut = m[1];
+        if (done < 0) { done = 0; }
+        _emit(n, event.DRAG_DONE, kind, n.px, n.py, 0, 0);
+        n.events[(n.ev_head + n.ev_len - 1) % MAX_EVENTS].action = cast(i32, done);
+        return;
+    }
     if (kind == p.DRAG_ENTER) {
         n.drag_formats = m[1] & 0xFFFF;
+        transfer.names_clear(&n.drag_names);
+        if ((n.drag_formats & p.DND_HTML) != 0) { transfer.names_add(&n.drag_names, _HTML, 9); }
         n.drag_actions = (m[1] >> 16) & 0xFF;
         _emit(n, event.DND_ENTER, kind, m[2], m[3], 0, 0);
         let is *event.Event as e = &n.events[(n.ev_head + n.ev_len - 1) % MAX_EVENTS];
@@ -551,6 +645,10 @@ fn _handle(n as *Native, m as *i64) as void {
                 n.drop_format = event.DROP_FILES;
             } else if (m[1] == p.DND_TEXT) {
                 n.drop_format = event.DROP_TEXT;
+            } else if (m[1] == p.DND_PNG) {
+                n.drop_format = transfer.PNG;
+            } else if (m[1] == p.DND_HTML) {
+                n.drop_format = transfer.NAMED;
             }
         }
         _emit(n, event.DND_DROP, kind, n.px, n.py, 0, 0);
@@ -820,6 +918,9 @@ fn _free(n as *Native) as void {
     transfer.bytes_free(&n.clip);
     transfer.bytes_free(&n.drop);
     transfer.bytes_free(&n.drop_paths);
+    transfer.names_free(&n.drag_names);
+    transfer.offer_free(&n.drag_offer);
+    transfer.bytes_free(&n.icon);
     mem.core.munmap(cast(*u8, n), sizeof(Native));
 }
 
@@ -1335,6 +1436,7 @@ fn drop_answer(w as *Window, takes as i32, action as i32) as i32 {
     let is i64 as format with mut = 0;
     if ((takes & event.DROP_FILES) != 0 && (n.drag_formats & p.DND_FILES) != 0) { format = p.DND_FILES; }
     else if ((takes & event.DROP_TEXT) != 0 && (n.drag_formats & p.DND_TEXT) != 0) { format = p.DND_TEXT; }
+    else if ((takes & transfer.PNG) != 0 && (n.drag_formats & p.DND_PNG) != 0) { format = p.DND_PNG; }
     let is i64 as act with mut = cast(i64, action);
     if (format == 0) { act = 0; }
     return cast(i32, p.send(n.chan, p.DRAG_ANSWER, format, act, 0) == 0);
@@ -1358,6 +1460,92 @@ fn dropped_text(w as *Window) as *u8 {
 fn dropped_text_length(w as *Window) as i64 {
     if (cast(i64, w.n) == 0 || w.n.drop_format != event.DROP_TEXT) { return 0; }
     return w.n.drop.len;
+}
+
+// The named format name (n bytes) taken alone: text/html is the one the
+// protocol carries.
+fn drop_answer_named(w as *Window, name as *u8, nn as i64, action as i32) as i32 {
+    let is *Native as n = w.n;
+    if (cast(i64, n) == 0 || n.alive == 0) { return 0; }
+    let is i64 as format with mut = 0;
+    if ((n.drag_formats & p.DND_HTML) != 0 && transfer.names_has(&n.drag_names, name, nn) == 1) { format = p.DND_HTML; }
+    let is i64 as act with mut = cast(i64, action);
+    if (format == 0) { act = 0; }
+    return cast(i32, p.send(n.chan, p.DRAG_ANSWER, format, act, 0) == 0);
+}
+
+fn drop_offered_names(w as *Window) as *transfer.Names {
+    if (cast(i64, w.n) == 0 || w.n.drag_names.n == 0) { return cast(*transfer.Names, 0); }
+    return &w.n.drag_names;
+}
+
+// A PNG's or HTML's bytes dropped.
+fn dropped_data(w as *Window) as *u8 {
+    if (cast(i64, w.n) == 0 || (w.n.drop_format != transfer.PNG && w.n.drop_format != transfer.NAMED)) { return cast(*u8, 0); }
+    return w.n.drop.data;
+}
+
+fn dropped_data_length(w as *Window) as i64 {
+    if (cast(i64, w.n) == 0 || (w.n.drop_format != transfer.PNG && w.n.drop_format != transfer.NAMED)) { return 0; }
+    return w.n.drop.len;
+}
+
+fn dropped_name(w as *Window) as *u8 {
+    if (cast(i64, w.n) == 0 || w.n.drop_format != transfer.NAMED) { return cast(*u8, 0); }
+    return _HTML;
+}
+
+// The image under the pointer while the next drag goes: argb, iw by ih
+// 0xAARRGGBB, at most DND_ICON_MAX a side, copied; null for none.
+fn drag_set_image(w as *Window, argb as *u8, iw as i64, ih as i64, hx as i64, hy as i64) as i32 {
+    let is *Native as n = w.n;
+    if (cast(i64, n) == 0) { return 0; }
+    transfer.bytes_clear(&n.icon);
+    n.icon_w = 0; n.icon_h = 0;
+    if (cast(i64, argb) == 0) { return 1; }
+    if (iw <= 0 || ih <= 0 || iw > p.DND_ICON_MAX || ih > p.DND_ICON_MAX) { return 0; }
+    if (transfer.bytes_set(&n.icon, argb, iw * ih * 4) == 0) { return 0; }
+    n.icon_w = iw; n.icon_h = ih; n.icon_hx = hx; n.icon_hy = hy;
+    return 1;
+}
+
+// A drag of what o offers, copied and kept until it ends (DRAG_DONE), the
+// actions allowed. Only from a press still held: the window manager takes
+// the pointer, and the press is said to be up, taken.
+fn drag_begin(w as *Window, o as *transfer.Offer, actions as i32) as i32 {
+    let is *Native as n = w.n;
+    if (cast(i64, n) == 0 || n.alive == 0 || n.buttons == 0 || n.dragging == 1) { return 0; }
+    let is i64 as formats = _drag_formats(o);
+    let is i64 as acts = cast(i64, actions) & (p.DND_COPY | p.DND_MOVE);
+    if (formats == 0 || acts == 0) { return 0; }
+    if (transfer.offer_copy(&n.drag_offer, o) == 0) { return 0; }
+    // The icon first, its pixels in a segment, b the pointer's place in it.
+    if (n.icon.len > 0) {
+        let is i64 as seg = os.caustic.seg_create((n.icon.len + 4095) / 4096, 0);
+        if (seg >= 0) {
+            if (os.caustic.seg_write(seg, 0, n.icon.data, n.icon.len) >= 0 && os.caustic.fd_send(n.chan, seg) == 0) {
+                p.send(n.chan, p.DRAG_ICON, p.wh(n.icon_w, n.icon_h), p.xy(n.icon_hx, n.icon_hy), 0);
+            }
+            os.caustic.close(seg);
+        }
+    }
+    if (p.send(n.chan, p.DRAG_START, formats, acts, 0) != 0) {
+        transfer.offer_free(&n.drag_offer);
+        return 0;
+    }
+    n.dragging = 1;
+    let is i64 as bit with mut = p.BTN_LEFT;
+    while (bit <= p.BTN_FORWARD) {
+        if ((n.buttons & bit) != 0) {
+            let is ie.Event as up with mut = _input(n, ie.BUTTON_UP);
+            up.detail = ie.BUTTON_TAKEN;
+            up.button = _button_of(bit);
+            ie.push(n.input, &up, cast(*u8, 0), 0);
+        }
+        bit = bit * 2;
+    }
+    n.buttons = 0;
+    return 1;
 }
 
 fn clear_drop(w as *Window) as void {

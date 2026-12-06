@@ -8,7 +8,7 @@ it; `backend.cst` is the window.
 ```
 causticos/
   proto.cst     the messages, packing, a reader that assembles them
-  backend.cst   the window: surface, frames, input, popups, clipboard, drops
+  backend.cst   the window: surface, frames, input, popups, clipboard, drag and drop
 ```
 
 ## The surface
@@ -51,11 +51,31 @@ a button mask and a position: `BUTTON_DOWN`/`UP` for each bit that changed,
 motion with no button held). An input method's composition is `IME_PREEDIT`,
 its result `IME_COMMIT`.
 
+## Drag and drop
+
+Both ways, in four formats: files (absolute paths, one a line), text, a PNG's
+bytes and HTML — which transfer.cst names `text/html`, so a drop of it is
+`NAMED` and taken with `drop_answer_named`. A drag out begins from a press
+still held (`DRAG_START`, after `DRAG_ICON` when there is an image, at most
+256 pixels a side); the window manager takes the pointer and the press is said
+to be up, taken. When it is let go over a window that takes it, the window
+manager asks for the one format chosen (`DRAG_SEND`), and the bytes go in a
+segment (`DRAG_DATA`) the window manager hands on as it is. `DRAG_END` is
+`DRAG_DONE`, with the action done, 0 for none. The offer is copied at the
+start and kept until then.
+
+## Opening a file
+
+`window/open.cst` hands a file's path to the window manager
+(`SPAWN_NAMED`), with the program the system's file manager opens it with: a
+`.cse` is run, a folder opens in `files`, a picture in `imgview`, a WAV in
+`aplay`, anything else in `vic`. A web link has nothing to open it.
+
 ## What it does not have
 
 No primary selection, and the clipboard is text: the window manager keeps
-one string. No drag source yet — drops are received. No transparency: the
-window manager composes opaque content. No scale: one pixel is one pixel.
+one string. No transparency: the window manager composes opaque content. No
+scale: one pixel is one pixel.
 
 ## Fonts
 
@@ -69,4 +89,5 @@ root lives in memory and is made again at every boot.
 
 `tools/causticos/run.sh` builds tests for `caustic-x86_64`, puts them on a
 root image beside the repository's `testdata/` and runs them in one headless
-boot of QEMU.
+boot of QEMU. `drag_test` and `open_test` play the window manager on a
+channel of their own.
