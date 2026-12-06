@@ -1,42 +1,57 @@
 # CausticOS audio
 
-Our own kernel, and therefore the one backend where both sides of the interface
-are ours to design.
+Our own kernel, and the one backend where both sides of the interface are
+ours. The kernel hands its converter to one program at a time; **soundd**, the
+system's mixer, holds it and sums everybody else. This backend is a client of
+soundd.
 
 ```
 causticos/
-  backend.cst   audio/device.cst implemented over the kernel's own calls
+  backend.cst       audio/device.cst over soundd's protocol
+  backend_test.cst  two devices playing at once, inside CausticOS
 ```
 
 ---
 
-## The one place the interface is a choice
+## Reaching soundd
 
-Every other backend adapts to something already decided by somebody else. Here
-the kernel's audio syscalls and this library's expectations can be designed
-against each other, so the layer's requirements become the specification.
+There is no service namespace on CausticOS: a program reaches soundd through
+the key `KEY_SOUND` its spawner handed it — the gate. `open` parks one end of
+a new channel there and writes a byte; soundd greets the other end with
+`HELLO`, whose first word is its magic (`"SNDD"` — netd greets with the same
+message number) and whose others are the rate and channels it mixes in. No
+gate, or something else at it, and `open` fails.
 
-What the layer needs is small and known: a device to open, a format to negotiate,
-a buffer of frames to hand over, and a signal when the next one is wanted. That
-is what ALSA's 33 PCM ioctls express, and most of them exist to describe hardware
-we would not be describing the same way.
+**Each device is a client of its own**, with one stream on its channel. soundd
+reads a client's channel while any of that client's streams has room; two
+streams on one channel would let a message arrive for one that has none, and
+soundd would drop what did not fit (it counts those as `DROPPED` in its log).
 
-So the sensible shape is the one CausticOS already uses elsewhere —
-`dev_open(DEV_AUDIO)`, a surface-style mmap for the ring, and an event when space
-frees — matching how `std/causticos/gfx.cst` reaches the framebuffer today.
+## The wire
 
----
+As the causticos repository's `userspace/lib/sndproto` defines it: a 32-byte
+header of four i64 `{type, stream, a, b}`, the PCM after a `WRITE`, at most
+4096 bytes of it a message so that a whole one is in flight at once.
 
-## Why it matters more than its user count
+There is no flow control message, on purpose: when a stream's staging in
+soundd is full it stops reading that channel, the channel fills, and `write`
+blocks — the hardware clock's backpressure, as ALSA's blocking `writei` gives
+the other backend.
 
-CausticOS is where the whole library runs with **no dependency anywhere in the
-stack**: KMS-style scanout that is ours, a software rasterizer that is ours, and
-audio that is ours. It is the configuration that proves the design was not
-quietly leaning on Linux the entire time.
+## What it does not do
 
----
+soundd neither resamples nor remixes. A device opens at **soundd's rate**,
+which `Device.sample_rate` reports and the caller generates at (as ALSA's
+fallback rate is reported); and at **its channel count**, which must be the
+one asked for — another is refused. Samples are signed 16-bit, interleaved.
 
-## Order of work
+`close` drains as ALSA's does: soundd answers `DRAINED` once the stream's
+staging is in the mix (the ring's own latency still follows, which is soundd's
+to play), then the stream and its channel are closed.
 
-Follows the kernel. Nothing here can be built before the kernel has an audio
-device, and when it does, this backend is the smallest of the twelve.
+## Testing
+
+`tools/causticos/run.sh` starts soundd as the test image's `/init` does
+(`tools/causticos/runall.cst`) and hands every test its gate. With
+`QEMU_WAV=file` QEMU records what reached the converter: `backend_test`'s two
+tones, 440 and 660 Hz, come out mixed at equal strength.

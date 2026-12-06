@@ -1,0 +1,248 @@
+// audio/causticos/backend.cst — audio/device.cst over soundd, CausticOS's mixer.
+//
+// The kernel gives one program at a time the converter; soundd holds it and
+// mixes everybody else. A program reaches soundd through the key KEY_SOUND
+// its spawner handed it — the gate: it parks one end of a new channel there,
+// writes a byte, and soundd greets the other end with HELLO, which says the
+// rate and channels it mixes in. Each device is a client of its own, with one
+// stream on its channel: soundd reads a client's channel while any of its
+// streams has room, so a second stream on the same channel could arrive for
+// one that has none, and soundd would drop what did not fit.
+//
+// The wire, as the causticos repository's userspace/lib/sndproto defines it:
+// a 32-byte header of four i64 {type, stream, a, b}, PCM after a WRITE, at
+// most 4096 bytes of it a message so a whole one is in flight at once. There
+// is no flow control on purpose: when a stream's staging in soundd is full it
+// stops reading the channel, and the write here blocks — the hardware clock's
+// backpressure, which is what ALSA's blocking writei gives the other backend.
+//
+// soundd does not resample and does not remix channels: a stream is opened at
+// its rate, which the device reports and the caller generates at (as ALSA's
+// fallback rate is reported), and at its channel count, which must be the one
+// asked for. Samples are signed 16-bit, interleaved.
+
+use "std/os.cst" as os;
+use "../device.cst" as dev;
+
+let is i64 as HDR_BYTES   with imut = 32;
+let is i64 as MAX_PAYLOAD with imut = 4096;
+let is i64 as MAGIC       with imut = 0x534E4444;   // "SNDD", HELLO's stream word
+
+// client -> soundd
+let is i64 as REQ_OPEN  with imut = 3;   // stream, a = rate (0: yours), b = channels
+let is i64 as REQ_WRITE with imut = 4;   // stream, b = bytes of PCM after
+let is i64 as REQ_GAIN  with imut = 5;   // stream, a = gain, UNITY unchanged
+let is i64 as REQ_DRAIN with imut = 6;   // stream -> EV_DRAINED once it is all mixed
+let is i64 as REQ_CLOSE with imut = 7;   // stream -> EV_CLOSED
+// soundd -> client
+let is i64 as EV_HELLO   with imut = 64;  // MAGIC, a = rate, b = channels << 32 | frame bytes
+let is i64 as EV_OPENED  with imut = 65;
+let is i64 as EV_DRAINED with imut = 66;
+let is i64 as EV_CLOSED  with imut = 67;
+let is i64 as EV_ERROR   with imut = 68;  // stream, a = why
+
+let is i64 as UNITY with imut = 256;
+
+// soundd's staging for a stream, in frames: what is queued ahead of the mix
+// at most, the nearest thing it has to ALSA's buffer.
+let is i64 as STAGE_FRAMES with imut = 16384;
+
+// The one stream on a device's channel.
+let is i64 as STREAM with imut = 1;
+
+// --- The channel ---
+
+// Raw writes and reads: the std's write() sends a missing descriptor's bytes
+// to the serial line.
+fn _write_all(fd as i64, p as *u8, n as i64) as i64 {
+    let is i64 as done with mut = 0;
+    while (done < n) {
+        let is i64 as r = syscall(11, fd, cast(i64, p) + done, n - done);
+        if (r <= 0) { return 0 - 1; }
+        done = done + r;
+    }
+    return 0;
+}
+
+fn _read_all(fd as i64, p as *u8, n as i64) as i64 {
+    let is i64 as done with mut = 0;
+    while (done < n) {
+        let is i64 as r = syscall(10, fd, cast(i64, p) + done, n - done);
+        if (r <= 0) { return 0 - 1; }
+        done = done + r;
+    }
+    return 0;
+}
+
+fn _send(fd as i64, kind as i64, stream as i64, a as i64, b as i64) as i64 {
+    let is [4]i64 as m;
+    m[0] = kind; m[1] = stream; m[2] = a; m[3] = b;
+    return _write_all(fd, cast(*u8, &m[0]), HDR_BYTES);
+}
+
+fn _readable(fd as i64, timeout_ns as i64) as i32 {
+    let is [3]i64 as e;
+    e[0] = fd; e[1] = os.caustic.POLL_READABLE; e[2] = 0;
+    if (os.caustic.poll(&e[0], 1, timeout_ns) <= 0) { return 0; }
+    return cast(i32, e[2] != 0);
+}
+
+// The next message within timeout_ns: 1, 0 when none came, -1 when the
+// channel broke. Only headers come this way: soundd sends no payload.
+fn _recv(fd as i64, out as *i64, timeout_ns as i64) as i32 {
+    if (_readable(fd, timeout_ns) == 0) { return 0; }
+    if (_read_all(fd, cast(*u8, out), HDR_BYTES) < 0) { return 0 - 1; }
+    return 1;
+}
+
+// Wait for the answer of type kind (or an error) about stream, within
+// timeout_ns; anything else is let go.
+// 1 for kind, 0 for an error or none, -1 for a broken channel.
+fn _await(fd as i64, stream as i64, kind as i64, timeout_ns as i64, m as *i64) as i32 {
+    let is i64 as deadline = os.caustic.time_ns() + timeout_ns;
+    while (1 == 1) {
+        let is i64 as left = deadline - os.caustic.time_ns();
+        if (left <= 0) { return 0; }
+        let is i32 as r = _recv(fd, m, left);
+        if (r < 0) { return 0 - 1; }
+        if (r == 0) { return 0; }
+        if (m[1] == stream) {
+            if (m[0] == kind) { return 1; }
+            if (m[0] == EV_ERROR) { return 0; }
+        }
+    }
+    return 0;
+}
+
+// --- The gate ---
+
+// A new client of soundd: its channel, greeted, with what it mixes in into
+// hello (rate, channels, frame bytes); -1 when there is no gate, soundd is
+// gone or something else is at the gate.
+fn _attach(hello as *i64) as i64 {
+    let is i64 as gate = os.caustic.key(os.caustic.KEY_SOUND);
+    if (gate < 0) { return 0 - 1; }
+    let is [4]i64 as ci;
+    if (os.caustic.chan_info(gate, &ci[0]) != 0) { return 0 - 1; }
+    let is [2]i64 as ch;
+    if (os.caustic.channel_create(&ch[0]) != 0) { return 0 - 1; }
+    // The gate holds one parked end at a time: another program parking at
+    // the same moment is waited out.
+    let is i64 as deadline = os.caustic.time_ns() + 2000000000;
+    while (1 == 1) {
+        let is i64 as r = os.caustic.fd_send(gate, ch[1]);
+        if (r == 0) { break; }
+        if (r != os.caustic.E_AGAIN || os.caustic.time_ns() >= deadline) {
+            os.caustic.close(ch[0]); os.caustic.close(ch[1]);
+            return 0 - 1;
+        }
+        os.caustic.sleep_ns(1000000);
+    }
+    os.caustic.close(ch[1]);
+    let is [1]u8 as wake;
+    wake[0] = cast(u8, 1);
+    if (_write_all(gate, &wake[0], 1) < 0) { os.caustic.close(ch[0]); return 0 - 1; }
+    // The greeting: proof that a mixer is behind the channel (netd greets
+    // with the same number; the magic is soundd's) and the shape it mixes in.
+    let is [4]i64 as m;
+    if (_recv(ch[0], &m[0], 2000000000) != 1 || m[0] != EV_HELLO || m[1] != MAGIC || m[2] <= 0) {
+        os.caustic.close(ch[0]);
+        return 0 - 1;
+    }
+    hello[0] = m[2];
+    hello[1] = (m[3] >> 32) & 0xFFFFFFFF;
+    hello[2] = m[3] & 0xFFFFFFFF;
+    return ch[0];
+}
+
+// --- The device ---
+
+fn open(cfg as *dev.Config) as dev.Device {
+    let is dev.Device as d;
+    d.fd = 0 - 1;
+    d.ok = 0;
+    d.sample_rate = 0;
+    d.channels = 0;
+    d.period_size = 0;
+    d.buffer_size = 0;
+    d.stream = 0;
+    let is [3]i64 as hello;
+    let is i64 as fd = _attach(&hello[0]);
+    if (fd < 0) { return d; }
+    let is i64 as rate = hello[0];
+    let is i64 as channels = hello[1];
+    let is i64 as fb = hello[2];
+    // Two bytes a sample is all a stream is; a mixer in anything else is not
+    // one this layer writes to.
+    let is [4]i64 as m;
+    if (cast(i64, cfg.channels) != channels || fb != channels * 2
+        || _send(fd, REQ_OPEN, STREAM, 0, channels) < 0
+        || _await(fd, STREAM, EV_OPENED, 2000000000, &m[0]) != 1) {
+        os.caustic.close(fd);
+        return d;
+    }
+    d.fd = fd;
+    d.ok = 1;
+    d.stream = STREAM;
+    d.sample_rate = cast(i32, rate);
+    d.channels = cast(i32, channels);
+    d.period_size = MAX_PAYLOAD / fb;
+    d.buffer_size = STAGE_FRAMES;
+    return d;
+}
+
+// frame_count frames from frames_ptr, in messages that fit a channel. Blocks
+// while soundd's staging for the stream is full. The frames written.
+fn write_frames(d as *dev.Device, frames_ptr as *u8, frame_count as i64) as i64 {
+    if (d.ok == 0 || d.fd < 0 || frame_count <= 0) { return 0; }
+    let is i64 as fb = cast(i64, d.channels) * 2;
+    let is i64 as bytes = frame_count * fb;
+    let is i64 as step = (MAX_PAYLOAD / fb) * fb;
+    let is i64 as done with mut = 0;
+    while (done < bytes) {
+        let is i64 as take with mut = bytes - done;
+        if (take > step) { take = step; }
+        if (_send(d.fd, REQ_WRITE, d.stream, 0, take) < 0) { break; }
+        if (_write_all(d.fd, cast(*u8, cast(i64, frames_ptr) + done), take) < 0) {
+            // Half a message on the channel: it cannot be put back in step.
+            d.ok = 0;
+            break;
+        }
+        done = done + take;
+    }
+    return done / fb;
+}
+
+// Nothing to recover: a stream soundd is not fed is mixed as silence.
+fn prepare(d as *dev.Device) as i32 {
+    if (d.ok == 0 || d.fd < 0) { return 0; }
+    return 1;
+}
+
+// The stream's gain, 256 unchanged (soundd keeps it within 0..1024).
+fn gain(d as *dev.Device, g as i64) as i32 {
+    if (d.ok == 0 || d.fd < 0) { return 0; }
+    return cast(i32, _send(d.fd, REQ_GAIN, d.stream, g, 0) == 0);
+}
+
+// Plays out what is queued, as ALSA's close drains: soundd answers DRAINED
+// once the stream's staging has gone into the mix (a ring of device latency
+// still follows, which is soundd's to play, not ours to wait for). Then the
+// stream is closed, and the device's channel with it.
+fn close(d as *dev.Device) as void {
+    if (d.ok == 1 && d.fd >= 0) {
+        let is [4]i64 as m;
+        if (_send(d.fd, REQ_DRAIN, d.stream, 0, 0) == 0) {
+            // Staging is a third of a second at most; a stuck mixer is not
+            // waited on for ever.
+            _await(d.fd, d.stream, EV_DRAINED, 2000000000, &m[0]);
+        }
+        if (_send(d.fd, REQ_CLOSE, d.stream, 0, 0) == 0) {
+            _await(d.fd, d.stream, EV_CLOSED, 500000000, &m[0]);
+        }
+    }
+    // A write cut half way leaves d.ok 0 with the channel still ours.
+    if (d.fd >= 0) { os.caustic.close(d.fd); }
+    d.fd = 0 - 1;
+    d.ok = 0;
+}

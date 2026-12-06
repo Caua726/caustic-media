@@ -27,7 +27,7 @@ audio/
   dsound/    Windows, COM — the compatibility floor       dsound/dsound.md
   wdmks/     Windows kernel streaming — lowest latency    wdmks/wdmks.md
 
-  causticos/ our own kernel                       causticos/causticos.md
+  causticos/ our own kernel, through soundd        causticos/causticos.md
 ```
 
 **Twelve backends**, each with a note of its own — the same treatment
