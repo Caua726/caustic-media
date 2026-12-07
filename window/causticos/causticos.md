@@ -153,5 +153,6 @@ root lives in memory and is made again at every boot.
 
 `tools/causticos/run.sh` builds tests for `caustic-x86_64`, puts them on a
 root image beside the repository's `testdata/` and runs them in one headless
-boot of QEMU. `clip_test`, `drag_test`, `open_test`, `look_test` and
-`output_test` play the window manager on a channel of their own.
+boot of QEMU. `clip_test`, `drag_test`, `open_test`, `look_test`,
+`output_test` and `popup_test` play the window manager on a channel of their
+own.
